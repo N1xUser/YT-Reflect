@@ -166,7 +166,7 @@ impl LocalDecoder {
         if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(extension);
         }
-        Self::open_media_source(Box::new(file), hint, byte_len, None, None, None, None)
+        Self::open_media_source(Box::new(file), hint, byte_len, None, None, None, None, None)
     }
 
     pub fn open_url(
@@ -174,10 +174,15 @@ impl LocalDecoder {
         buffering: Arc<AtomicBool>,
         cancelled: Arc<AtomicBool>,
     ) -> Result<(Self, TrackInfo), String> {
-        let http = HttpMediaSource::open(source, buffering, cancelled)?;
+        let http = HttpMediaSource::open(source, Arc::clone(&buffering), Arc::clone(&cancelled))?;
         let byte_len = http.byte_len().or(source.content_length_hint);
         let mut hint = Hint::new();
-        if let Some(ext) = source.guessed_extension() {
+        let guessed_ext = source.guessed_extension();
+        let is_mp4 = matches!(guessed_ext, Some("m4a" | "mp4" | "mov"))
+            || http
+                .content_type()
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("mp4"));
+        if let Some(ext) = guessed_ext {
             hint.with_extension(ext);
         } else if let Some(ct) = http.content_type() {
             hint.mime_type(ct);
@@ -187,6 +192,38 @@ impl LocalDecoder {
             .as_deref()
             .map(AudioCodec::from_name)
             .filter(|&c| c != AudioCodec::Unknown);
+        let duration_ns_hint = source
+            .duration_ms_hint
+            .map(|ms| ms.saturating_mul(1_000_000));
+        if is_mp4 {
+            let seekable_flag = http.seekable_flag();
+            http.set_seekable(false);
+            match Self::open_media_source(
+                Box::new(http),
+                hint.clone(),
+                byte_len,
+                codec_hint,
+                source.bitrate_kbps_hint,
+                source.sample_rate_hz_hint,
+                duration_ns_hint,
+                Some(seekable_flag),
+            ) {
+                Ok(opened) => return Ok(opened),
+                Err(_) => {
+                    let retry_http = HttpMediaSource::open(source, buffering, cancelled)?;
+                    return Self::open_media_source(
+                        Box::new(retry_http),
+                        hint,
+                        byte_len,
+                        codec_hint,
+                        source.bitrate_kbps_hint,
+                        source.sample_rate_hz_hint,
+                        duration_ns_hint,
+                        None,
+                    );
+                }
+            }
+        }
         Self::open_media_source(
             Box::new(http),
             hint,
@@ -194,12 +231,12 @@ impl LocalDecoder {
             codec_hint,
             source.bitrate_kbps_hint,
             source.sample_rate_hz_hint,
-            source
-                .duration_ms_hint
-                .map(|ms| ms.saturating_mul(1_000_000)),
+            duration_ns_hint,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_media_source(
         media: Box<dyn MediaSource>,
         hint: Hint,
@@ -208,6 +245,7 @@ impl LocalDecoder {
         bitrate_hint: Option<u32>,
         sample_rate_hint: Option<u32>,
         duration_ns_hint: Option<u64>,
+        seekable_after_probe: Option<Arc<AtomicBool>>,
     ) -> Result<(Self, TrackInfo), String> {
         let stream = MediaSourceStream::new(media, MediaSourceStreamOptions::default());
         let mut probed = symphonia::default::get_probe()
@@ -221,6 +259,9 @@ impl LocalDecoder {
                 &MetadataOptions::default(),
             )
             .map_err(|err| err.to_string())?;
+        if let Some(flag) = seekable_after_probe {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
         let mut format = probed.format;
         let track = format
             .default_track()

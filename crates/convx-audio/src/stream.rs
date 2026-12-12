@@ -9,8 +9,8 @@ use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE, USER_AGENT};
 use symphonia::core::io::MediaSource;
 
-const CHUNK_SIZE: u64 = 1024 * 1024;
-const MAX_CACHED_CHUNKS: usize = 24;
+const CHUNK_SIZE: u64 = 256 * 1024;
+const MAX_CACHED_CHUNKS: usize = 64;
 const MAX_FULL_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -179,7 +179,7 @@ pub struct HttpMediaSource {
     headers: HeaderMap,
     position: u64,
     total_len: Option<u64>,
-    seekable: bool,
+    seekable: Arc<AtomicBool>,
     chunks: HashMap<u64, CachedChunk>,
     use_counter: u64,
     full_body: Option<Vec<u8>>,
@@ -230,7 +230,7 @@ impl HttpMediaSource {
             headers,
             position: 0,
             total_len,
-            seekable: true,
+            seekable: Arc::new(AtomicBool::new(true)),
             chunks: HashMap::new(),
             use_counter: 0,
             full_body: None,
@@ -245,6 +245,14 @@ impl HttpMediaSource {
 
     pub fn content_type(&self) -> Option<&str> {
         self.content_type.as_deref()
+    }
+
+    pub fn seekable_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.seekable)
+    }
+
+    pub fn set_seekable(&self, seekable: bool) {
+        self.seekable.store(seekable, Ordering::Release);
     }
 
     fn fetch_chunk(&mut self, chunk_index: u64) -> io::Result<()> {
@@ -294,7 +302,7 @@ impl HttpMediaSource {
 
         if status == StatusCode::OK && !use_query_range {
             self.total_len = Some(bytes.len() as u64);
-            self.seekable = true;
+            self.seekable.store(true, Ordering::Release);
             self.full_body = Some(bytes);
             self.chunks.clear();
             return Ok(());
@@ -508,7 +516,7 @@ impl Seek for HttpMediaSource {
 
 impl MediaSource for HttpMediaSource {
     fn is_seekable(&self) -> bool {
-        self.seekable
+        self.seekable.load(Ordering::Acquire)
     }
 
     fn byte_len(&self) -> Option<u64> {

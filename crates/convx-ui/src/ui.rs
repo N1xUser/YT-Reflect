@@ -3626,12 +3626,20 @@ fn compose_settings(
     let mut y = area.y + 12.0 - state.scroll_y;
 
     scene.text_styled(
-        Rect::new(x0, y, inner_w - 150.0, 44.0),
+        Rect::new(x0, y, 148.0, 44.0),
         34.0,
         TextWeight::Bold,
         TextAlign::Left,
         pal.text_primary,
         "Settings",
+    );
+    scene.text_styled(
+        Rect::new(x0 + 152.0, y + 17.0, 140.0, 20.0),
+        13.0,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_dim,
+        crate::APP_VERSION,
     );
     pill_button_base(
         scene,

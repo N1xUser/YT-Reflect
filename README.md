@@ -1,7 +1,7 @@
 <div align="center">
   <img src="crates/convx-ui/assets/yt-reflect.webp" alt="Youtube Reflect Logo" width="88" height="88" />
   <h1>Youtube Reflect</h1>
-  <p><strong>A fast, native desktop YouTube Music player with a Liquid Glass interface, synced lyrics, and built-in 10-band equalizer.</strong></p>
+  <p><strong>Beta 1.0.0</strong> — A fast, native desktop YouTube Music player with a Liquid Glass interface, synced lyrics, and built-in 10-band equalizer.</p>
   <p>Built from the ground up in Rust for Windows and Linux — no Electron, no browser overhead.</p>
 </div>
 
@@ -18,7 +18,7 @@ Instead of wrapping a web page in a heavy browser, Youtube Reflect renders its e
 ### What You Can Do
 
 - **Smooth Launch Experience**: Opens with a clean centered logo splash screen that fades smoothly into your music feed.
-- **Full YouTube Music Browsing**: Explore Home recommendations, mood filters (`Relax`, `Energize`, `Focus`, `Workout`, and more), Radio mixes, Moods & Genres, and instant live Search.
+- **Full YouTube Music Browsing**: Explore Home recommendations, mood filters (`Relax`, `Energize`, `Focus`, `Workout`, and more), Radio mixes, Moods & Genres, and rich live Search that combines songs, videos, artists, albums, and playlists in parallel.
 - **Immersive Now Playing**: Switch between five customizable player layouts (`Square Artwork`, `Apple Music V2`, `Full Bleed`, `Vinyl Disc`, and `Compact`), enjoy blurred artwork backdrops, and follow along with synced lyrics.
 - **Customizable Liquid Glass Look**: Fine-tune blur radius, refraction, vibrancy, tint opacity, rim thickness, frost grain, and background modes in real time with a live preview.
 - **Built-In Sound Shaping**: Adjust a 10-band equalizer with instant presets (`Flat`, `Bass`, `Vocal`, `Treble`), configure gapless playback or crossfade, and choose your preferred streaming audio quality.
@@ -182,6 +182,7 @@ The Cargo workspace is organized into four crates with clear ownership boundarie
 
 ### Technical Highlights
 
+- **Enriched All Search & Fast Long-Track Streaming**: `SearchFilter::All` runs `Summary`, `Songs`, `Videos`, and `Playlists` queries in parallel via `std::thread::scope`, deduplicating results and preserving pagination tokens. Stream resolution probes two byte ranges in parallel, and `HttpMediaSource` uses 256 KiB chunks (64-slab LRU cache) with fast-start MP4 probing (`is_seekable = false` during `IsoMp4Reader::try_new`, re-enabled immediately after probe) so hour-long tracks start immediately without scanning the full file.
 - **Startup Logo Splash & Fade-Out**: `UiAnimState::trigger_startup_splash` runs a 1.25-second launch sequence (`SPLASH_DURATION = 1.25`) rendered on `Layer::Overlay` from the very first `Bootstrap` frame through `wgpu` handoff. The centered `Youtube Reflect` logo and bold wordmark ease in (scale `0.90 -> 1.0`), hold cleanly, and transition out with a smoothstep fade (`0.70s -> 1.25s`, subtle scale `1.0 -> 1.08`) while blocking accidental pointer hits until the UI is revealed.
 - **Layered Liquid Glass Optical Pipeline**: Renders `Layer::Base` offscreen over a configurable background (`Solid`, `ArtworkGlass`, or `CustomImage`), runs a variable-spread 5-stage Dual-Kawase blur pyramid, and composites physical glass surfaces (curved-bevel SDF dome refraction, RGB chromatic aberration, Fresnel catchlights, configurable rim thickness, tint opacity, vibrancy, frost grain, opt-in top/bottom soft edge blur, traveling spring-animated hover lens, and flush left sidebar).
 - **On-Demand GPU Thumbnail & Multi-Script Glyph Atlases**: 4096x4096 (256-slot) thumbnail atlas with GPU-driven missing-slot detection (`ensure_visible`) and frame-budgeted uploads (max 2 uploads / 1.5 ms per frame), paired with a 4096x4096 padded glyph atlas supporting lazy-loaded multi-script fallback fonts and Unicode normalization.

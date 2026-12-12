@@ -2,6 +2,7 @@ mod auth;
 mod lyrics_client;
 mod parser;
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::io::Read;
@@ -13,8 +14,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 
 use crate::catalog::{
-    AccountInfo, AlbumPage, ArtistItemsPage, ArtistPage, AuthSession, ExploreFeed, HistoryPage,
-    HomeFeed, LibraryPage, MoodSection, NextQueuePage, PlaylistPage, RelatedPage,
+    AccountInfo, AlbumPage, ArtistItemsPage, ArtistPage, AuthSession, CatalogItem, ExploreFeed,
+    HistoryPage, HomeFeed, LibraryPage, MoodSection, NextQueuePage, PlaylistPage, RelatedPage,
     ResolvedAudioStream, ResolvedLyrics, SearchFilter, SearchPage, SearchSuggestions,
     SearchSummary, ShelfSection,
 };
@@ -906,13 +907,16 @@ impl InnertubeClient {
             return Ok(SearchPage::default());
         }
         if matches!(filter, SearchFilter::All) {
-            let summary = self.search_summary(q)?;
-            let items = summary.sections.into_iter().flat_map(|s| s.items).collect();
-            return Ok(SearchPage {
-                items,
-                continuation: None,
-            });
+            return self.search_all_enriched(q);
         }
+        self.search_filtered(q, filter)
+    }
+
+    fn search_filtered(
+        &self,
+        q: &str,
+        filter: SearchFilter,
+    ) -> Result<SearchPage, InnertubeError> {
         let mut map = serde_json::Map::new();
         map.insert(
             String::from("context"),
@@ -924,6 +928,118 @@ impl InnertubeClient {
         }
         let json = self.post_json(&CLIENT_WEB_REMIX, "search", &Value::Object(map), None)?;
         Ok(parser::parse_search_page(&json))
+    }
+
+    fn search_all_enriched(&self, q: &str) -> Result<SearchPage, InnertubeError> {
+        let (summary_res, songs_res, videos_res, playlists_res) = std::thread::scope(|scope| {
+            let s_handle = scope.spawn(|| self.search_summary(q));
+            let songs_handle = scope.spawn(|| self.search_filtered(q, SearchFilter::Songs));
+            let videos_handle = scope.spawn(|| self.search_filtered(q, SearchFilter::Videos));
+            let playlists_handle = scope.spawn(|| self.search_filtered(q, SearchFilter::Playlists));
+            (
+                s_handle.join().unwrap_or_else(|_| {
+                    Err(InnertubeError::Network(String::from("search task panicked")))
+                }),
+                songs_handle.join().unwrap_or_else(|_| {
+                    Err(InnertubeError::Network(String::from("songs task panicked")))
+                }),
+                videos_handle.join().unwrap_or_else(|_| {
+                    Err(InnertubeError::Network(String::from("videos task panicked")))
+                }),
+                playlists_handle.join().unwrap_or_else(|_| {
+                    Err(InnertubeError::Network(String::from(
+                        "playlists task panicked",
+                    )))
+                }),
+            )
+        });
+
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_unique = |item: CatalogItem| -> bool {
+            let key = format!("{}:{}", item_kind_tag(&item), item.id());
+            if item.id().is_empty() || !seen.insert(key) {
+                return false;
+            }
+            items.push(item);
+            true
+        };
+
+        let summary_ok = match summary_res {
+            Ok(summary) => {
+                for section in summary.sections {
+                    for item in section.items {
+                        push_unique(item);
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        let mut continuation = None;
+        let songs_ok = match songs_res {
+            Ok(page) => {
+                continuation = page.continuation;
+                let mut added = 0_usize;
+                for item in page.items {
+                    if added >= 12 {
+                        break;
+                    }
+                    if push_unique(item) {
+                        added += 1;
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        let videos_ok = match videos_res {
+            Ok(page) => {
+                if continuation.is_none() {
+                    continuation = page.continuation;
+                }
+                let mut added = 0_usize;
+                for item in page.items {
+                    if added >= 10 {
+                        break;
+                    }
+                    if push_unique(item) {
+                        added += 1;
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        let playlists_ok = match playlists_res {
+            Ok(page) => {
+                let mut added = 0_usize;
+                for item in page.items {
+                    if added >= 12 {
+                        break;
+                    }
+                    if push_unique(item) {
+                        added += 1;
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        if !summary_ok && !songs_ok && !videos_ok && !playlists_ok {
+            return Err(InnertubeError::Network(String::from(
+                "all search requests failed",
+            )));
+        }
+
+        Ok(SearchPage {
+            items,
+            continuation,
+        })
     }
 
     pub fn search_continuation(&self, continuation: &str) -> Result<SearchPage, InnertubeError> {
@@ -1311,11 +1427,6 @@ impl InnertubeClient {
             .filter(|&len| len > 0)
             .map(|len| (len - 1).min(16_383))
             .unwrap_or(16_383);
-        let first = self.probe_range(url, headers, 0, first_end);
-        if first != ProbeResult::RangeReadable {
-            return first;
-        }
-
         let probe_offset = match content_length.filter(|&len| len > 65_536) {
             Some(len) => (len / 2)
                 .min(1_572_864)
@@ -1326,13 +1437,26 @@ impl InnertubeClient {
             .filter(|&len| len > probe_offset)
             .map(|len| (len - 1).min(probe_offset + 16_383))
             .unwrap_or(probe_offset + 16_383);
-        if second_end > probe_offset {
-            let second = self.probe_range(url, headers, probe_offset, second_end);
-            if second == ProbeResult::Refused || second == ProbeResult::Unavailable {
-                return second;
-            }
+
+        if second_end <= probe_offset {
+            return self.probe_range(url, headers, 0, first_end);
         }
 
+        let (first, second) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| self.probe_range(url, headers, 0, first_end));
+            let h2 = scope.spawn(|| self.probe_range(url, headers, probe_offset, second_end));
+            (
+                h1.join().unwrap_or(ProbeResult::Unavailable),
+                h2.join().unwrap_or(ProbeResult::Unavailable),
+            )
+        });
+
+        if first != ProbeResult::RangeReadable {
+            return first;
+        }
+        if second == ProbeResult::Refused || second == ProbeResult::Unavailable {
+            return second;
+        }
         ProbeResult::RangeReadable
     }
 
@@ -1639,6 +1763,15 @@ impl InnertubeClient {
         Err(InnertubeError::Network(String::from(
             "request retries exhausted",
         )))
+    }
+}
+
+fn item_kind_tag(item: &CatalogItem) -> &'static str {
+    match item {
+        CatalogItem::Song(_) => "song",
+        CatalogItem::Album(_) => "album",
+        CatalogItem::Artist(_) => "artist",
+        CatalogItem::Playlist(_) => "playlist",
     }
 }
 
