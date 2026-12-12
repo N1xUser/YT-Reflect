@@ -2498,7 +2498,47 @@ impl App {
             let next = self.standby.take().unwrap();
             self.current = next.request;
             self.standby_failed = false;
+            self.prefs.position_ns = 0;
+            self.resolved_stream = None;
+            self.lyrics = Lyrics::default();
+            self.lyrics_ui.clear();
             self.play_queue.select(next.index);
+            if let Some(item) = self.play_queue.current_item().cloned() {
+                if item.to_saved().is_some() {
+                    self.record_recent_track(&item);
+                    if self.route != Route::Tab(NavTab::Radio) || self.radio_cards.is_empty() {
+                        self.rebuild_radio_cards();
+                    }
+                }
+                match &item.source {
+                    TrackSource::Local(_) => {
+                        self.artwork.set_local_hero(None, self.renderer.as_mut());
+                    }
+                    TrackSource::YouTube {
+                        video_id,
+                        playlist_id,
+                    } => {
+                        self.artwork.clear_hero(self.renderer.as_mut());
+                        self.artwork.request_hero(item.thumbnail_url.as_deref());
+                        self.artwork.request_thumb(item.thumbnail_url.as_deref());
+                        self.anim.trigger_art_bounce();
+                        self.backend.send(BackendJob::Lyrics {
+                            request: next.request,
+                            video_id: video_id.clone(),
+                            title: item.title.clone(),
+                            artist: item.artist.clone(),
+                            duration_secs: item.duration_secs,
+                            lyrics_browse_id: None,
+                        });
+                        if self.backend.is_authenticated() {
+                            self.backend.send(BackendJob::RegisterPlayback {
+                                video_id: video_id.clone(),
+                                playlist_id: playlist_id.clone(),
+                            });
+                        }
+                    }
+                }
+            }
             self.accept_track(next.request, next.info.unwrap());
         }
         if snapshot.ended && self.loaded && !self.ended_handled {
@@ -3738,6 +3778,12 @@ impl ApplicationHandler<Event> for App {
                         if let Some(window) = &self.window {
                             let size = window.inner_size();
                             renderer.resize(size.width, size.height);
+                        }
+                        if let Some(item) = self.play_queue.current_item().cloned()
+                            && matches!(item.source, TrackSource::YouTube { .. })
+                        {
+                            self.artwork.request_hero(item.thumbnail_url.as_deref());
+                            self.artwork.request_thumb(item.thumbnail_url.as_deref());
                         }
                         self.artwork.sync_renderer(&mut renderer, &self.scene);
                         if let Some(bg) = &self.custom_background {
