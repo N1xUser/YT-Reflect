@@ -9,7 +9,26 @@ use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE, USER_AGENT};
 use symphonia::core::io::MediaSource;
 
-const CHUNK_SIZE: u64 = 256 * 1024;
+use yt_reflect_domain::catalog::STREAM_PREFIX_BYTES;
+
+const CHUNK_SIZE: u64 = 128 * 1024;
+
+fn chunk_start(index: u64) -> u64 {
+    if index == 0 {
+        0
+    } else {
+        STREAM_PREFIX_BYTES.saturating_add((index - 1).saturating_mul(CHUNK_SIZE))
+    }
+}
+
+fn chunk_index(position: u64) -> u64 {
+    if position < STREAM_PREFIX_BYTES {
+        0
+    } else {
+        1 + (position - STREAM_PREFIX_BYTES) / CHUNK_SIZE
+    }
+}
+
 const MAX_CACHED_CHUNKS: usize = 64;
 const MAX_FULL_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -35,6 +54,7 @@ fn parse_url_clen(url: &str) -> Option<u64> {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamSource {
+    pub initial_bytes: Vec<u8>,
     pub url: String,
     pub user_agent: Option<String>,
     pub headers: Vec<(String, String)>,
@@ -144,6 +164,7 @@ impl From<&yt_reflect_domain::catalog::ResolvedAudioStream> for StreamSource {
             .with_headers(stream.request_headers.clone())
             .with_mime_type(stream.mime_type.clone())
             .with_codec_hint(stream.codec.label());
+        source.initial_bytes.clone_from(&stream.initial_bytes);
         if stream.bitrate_kbps > 0 {
             source = source.with_bitrate_kbps(stream.bitrate_kbps);
         }
@@ -173,10 +194,22 @@ struct CachedChunk {
     last_used: u64,
 }
 
-pub struct HttpMediaSource {
+#[derive(Clone)]
+struct RangeClient {
     client: Client,
     url: String,
     headers: HeaderMap,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct Prefetch {
+    index: u64,
+    task: std::thread::JoinHandle<io::Result<RangeResponse>>,
+}
+
+pub struct HttpMediaSource {
+    remote: RangeClient,
+    pending: Option<Prefetch>,
     position: u64,
     total_len: Option<u64>,
     seekable: Arc<AtomicBool>,
@@ -184,7 +217,6 @@ pub struct HttpMediaSource {
     use_counter: u64,
     full_body: Option<Vec<u8>>,
     buffering: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
     content_type: Option<String>,
 }
 
@@ -196,7 +228,7 @@ impl HttpMediaSource {
     ) -> Result<Self, String> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(25))
+            .timeout(Duration::from_secs(10))
             .build()
             .map_err(|err| err.to_string())?;
 
@@ -225,9 +257,13 @@ impl HttpMediaSource {
             .content_length_hint
             .or_else(|| parse_url_clen(&source.url));
         let mut media = Self {
-            client,
-            url: source.url.clone(),
-            headers,
+            remote: RangeClient {
+                client,
+                url: source.url.clone(),
+                headers,
+                cancelled,
+            },
+            pending: None,
             position: 0,
             total_len,
             seekable: Arc::new(AtomicBool::new(true)),
@@ -235,11 +271,21 @@ impl HttpMediaSource {
             use_counter: 0,
             full_body: None,
             buffering,
-            cancelled,
             content_type: source.mime_type.clone(),
         };
 
-        media.fetch_chunk(0).map_err(|err| err.to_string())?;
+        let expected = total_len.unwrap_or(u64::MAX).min(STREAM_PREFIX_BYTES);
+        if expected > 0 && source.initial_bytes.len() as u64 == expected {
+            media.chunks.insert(
+                0,
+                CachedChunk {
+                    data: source.initial_bytes.clone(),
+                    last_used: 0,
+                },
+            );
+        } else {
+            media.fetch_chunk(0).map_err(|err| err.to_string())?;
+        }
         Ok(media)
     }
 
@@ -255,33 +301,70 @@ impl HttpMediaSource {
         self.seekable.store(seekable, Ordering::Release);
     }
 
+    fn prefetch(&mut self, index: u64) {
+        let start = chunk_start(index);
+        if self.full_body.is_some()
+            || self.chunks.contains_key(&index)
+            || self.total_len.is_some_and(|total| start >= total)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.index == index || !p.task.is_finished())
+        {
+            return;
+        }
+        let end = chunk_start(index + 1).min(self.total_len.unwrap_or(u64::MAX)) - 1;
+        let remote = self.remote.clone();
+        let use_query_range = is_googlevideo_playback(&remote.url);
+        self.pending = std::thread::Builder::new()
+            .name("audio-read-ahead".into())
+            .spawn(move || remote.fetch_range_with_retry(start, end, use_query_range))
+            .ok()
+            .map(|task| Prefetch { index, task });
+    }
+
     fn fetch_chunk(&mut self, chunk_index: u64) -> io::Result<()> {
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.remote.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+                io::ErrorKind::ConnectionAborted,
                 "Stream cancelled",
             ));
         }
         if self.chunks.contains_key(&chunk_index) || self.full_body.is_some() {
             return Ok(());
         }
-        let start = chunk_index.saturating_mul(CHUNK_SIZE);
+        let start = chunk_start(chunk_index);
         if let Some(total) = self.total_len
             && start >= total
         {
             return Ok(());
         }
-        let end = match self.total_len {
-            Some(total) => start
-                .saturating_add(CHUNK_SIZE)
-                .saturating_sub(1)
-                .min(total.saturating_sub(1)),
-            None => start.saturating_add(CHUNK_SIZE).saturating_sub(1),
+        let end = chunk_start(chunk_index + 1).min(self.total_len.unwrap_or(u64::MAX)) - 1;
+        let use_query_range = is_googlevideo_playback(&self.remote.url);
+        let task = match self.pending.take() {
+            Some(pending) if pending.index == chunk_index => pending.task,
+            other => {
+                self.pending = other;
+                let remote = self.remote.clone();
+                std::thread::Builder::new()
+                    .name("audio-read".into())
+                    .spawn(move || remote.fetch_range_with_retry(start, end, use_query_range))?
+            }
         };
-
-        let use_query_range = is_googlevideo_playback(&self.url);
         self.buffering.store(true, Ordering::Release);
-        let result = self.fetch_range_with_retry(start, end, use_query_range);
+        while !task.is_finished() {
+            if self.remote.cancelled.load(Ordering::Acquire) {
+                self.buffering.store(false, Ordering::Release);
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "Stream cancelled",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = task
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("Audio download worker stopped")));
         self.buffering.store(false, Ordering::Release);
 
         let (status, content_range, content_length, content_type, bytes) = result?;
@@ -335,7 +418,9 @@ impl HttpMediaSource {
         );
         Ok(())
     }
+}
 
+impl RangeClient {
     fn fetch_range_with_retry(
         &self,
         start: u64,
@@ -347,7 +432,7 @@ impl HttpMediaSource {
         for attempt in 0..3 {
             if self.cancelled.load(Ordering::Acquire) {
                 return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
+                    io::ErrorKind::ConnectionAborted,
                     "Stream cancelled",
                 ));
             }
@@ -439,9 +524,9 @@ impl Read for HttpMediaSource {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.cancelled.load(Ordering::Acquire) {
+        if self.remote.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+                io::ErrorKind::ConnectionAborted,
                 "Stream cancelled",
             ));
         }
@@ -461,8 +546,8 @@ impl Read for HttpMediaSource {
         {
             return Ok(0);
         }
-        let chunk_index = self.position / CHUNK_SIZE;
-        let chunk_offset = (self.position % CHUNK_SIZE) as usize;
+        let chunk_index = chunk_index(self.position);
+        let chunk_offset = (self.position - chunk_start(chunk_index)) as usize;
         if !self.chunks.contains_key(&chunk_index) {
             self.fetch_chunk(chunk_index)?;
         }
@@ -476,6 +561,7 @@ impl Read for HttpMediaSource {
             self.position += count as u64;
             return Ok(count);
         }
+        self.prefetch(chunk_index + 1);
         self.use_counter = self.use_counter.wrapping_add(1);
         let Some(chunk) = self.chunks.get_mut(&chunk_index) else {
             return Ok(0);

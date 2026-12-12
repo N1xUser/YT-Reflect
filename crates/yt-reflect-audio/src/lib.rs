@@ -1,6 +1,8 @@
 mod decode;
 mod eq;
 mod opus;
+mod live;
+pub use live::ffmpeg;
 mod stream;
 
 use std::path::{Path, PathBuf};
@@ -260,8 +262,9 @@ impl Clock {
             }
             break;
         }
-        let buffering =
-            self.io_buffering.load(Ordering::Acquire) || self.buffering.load(Ordering::Acquire);
+        let starting = self.published_generation.load(Ordering::Acquire) != generation;
+        let buffering = self.buffering.load(Ordering::Acquire)
+            || (starting && self.io_buffering.load(Ordering::Acquire));
         Snapshot {
             request,
             duration_ns: (duration != VOID).then_some(duration),
@@ -473,8 +476,36 @@ struct Output {
     started: bool,
 }
 
+enum PlaybackDecoder {
+    File(LocalDecoder),
+    Live(live::LiveAudio),
+}
+
+impl PlaybackDecoder {
+    fn rate(&self) -> u32 {
+        match self {
+            Self::File(d) => d.rate,
+            Self::Live(_) => live::RATE,
+        }
+    }
+
+    fn next_frame(&mut self) -> Result<Option<[f32; 2]>, String> {
+        match self {
+            Self::File(d) => d.next_frame(),
+            Self::Live(d) => d.next_frame().map(Some),
+        }
+    }
+
+    fn seek(&mut self, position: u64) -> Result<u64, String> {
+        match self {
+            Self::File(d) => d.seek(position),
+            Self::Live(_) => Ok(0),
+        }
+    }
+}
+
 struct Deck {
-    decoder: LocalDecoder,
+    decoder: PlaybackDecoder,
     track: TrackStamp,
     base_ns: u64,
     frames: u64,
@@ -487,7 +518,7 @@ struct Deck {
 }
 
 impl Deck {
-    fn new(decoder: LocalDecoder, base_ns: u64, generation: u64, track: TrackStamp) -> Self {
+    fn new(decoder: PlaybackDecoder, base_ns: u64, generation: u64, track: TrackStamp) -> Self {
         Self {
             decoder,
             track,
@@ -530,7 +561,7 @@ impl Deck {
         });
         if stereo.is_some() {
             self.frames += 1;
-            self.phase += self.decoder.rate as u64;
+            self.phase += self.decoder.rate() as u64;
             while self.phase >= output_rate as u64 && self.left.is_some() {
                 self.phase -= output_rate as u64;
                 self.left = self.right.take();
@@ -603,11 +634,21 @@ fn open_input(
     source: &MediaInput,
     buffering: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-) -> Result<(LocalDecoder, TrackInfo), String> {
-    match source {
+) -> Result<(PlaybackDecoder, TrackInfo), String> {
+    let (decoder, info) = match source {
         MediaInput::File(path) => LocalDecoder::open(path),
+        MediaInput::Url(stream) if stream.mime_type.as_deref() == Some("application/vnd.apple.mpegurl") => {
+            let decoder = live::LiveAudio::open(stream, cancel)?;
+            return Ok((PlaybackDecoder::Live(decoder), TrackInfo {
+                sample_rate: live::RATE,
+                channels: 2,
+                codec: AudioCodec::Aac,
+                ..Default::default()
+            }));
+        }
         MediaInput::Url(stream) => LocalDecoder::open_url(stream, buffering, cancel),
-    }
+    }?;
+    Ok((PlaybackDecoder::File(decoder), info))
 }
 
 fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
@@ -1215,6 +1256,36 @@ mod tests {
         assert!(remaining > 2000 && remaining <= 2500);
 
         drop(server);
+    }
+
+    #[test]
+    #[ignore = "requires a long YouTube video and network access"]
+    fn starts_long_youtube_stream() {
+        let client = yt_reflect_domain::innertube::InnertubeClient::new().unwrap();
+        let id = std::env::var("YT_REFLECT_LONG_VIDEO").unwrap_or_else(|_| "n61ULEU7CO0".into());
+        let start = std::time::Instant::now();
+        let resolved = client.resolve_audio_stream(&id).unwrap();
+        let source = StreamSource::from(&resolved);
+        eprintln!(
+            "Resolved {:?} ms, {} in {:?}, prefix {} bytes",
+            source.duration_ms_hint,
+            resolved.mime_type,
+            start.elapsed(),
+            source.initial_bytes.len()
+        );
+        assert!(source.duration_ms_hint.unwrap_or_default() >= 3_600_000);
+        let (mut decoder, _) = LocalDecoder::open_url(
+            &source,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(decoder.next_frame().unwrap().is_some());
+        eprintln!("First decoded sample in {:?}", start.elapsed());
+        for _ in 0..decoder.rate * 5 {
+            assert!(decoder.next_frame().unwrap().is_some());
+        }
+        eprintln!("Five seconds decoded in {:?}", start.elapsed());
     }
 
     #[test]

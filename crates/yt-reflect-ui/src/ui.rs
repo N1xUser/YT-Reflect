@@ -4,6 +4,7 @@ use crate::{
     LyricsFont, PlayerConfig, PlayerLayout, PlayerToggle, Rect, Scene, SettingsTab, SidePanelParam,
     SliderStyle, TextAlign, TextWeight, TextureId, UiAnimState, color,
 };
+use crate::{BackgroundParam, BackgroundPlayback};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavTab {
@@ -271,6 +272,7 @@ pub struct UiPlayback {
     pub buffering: bool,
     pub position_ns: u64,
     pub duration_ns: u64,
+    pub live: bool,
     pub volume: f32,
     pub muted: bool,
     pub liked: bool,
@@ -292,6 +294,7 @@ impl Default for UiPlayback {
             buffering: false,
             position_ns: 0,
             duration_ns: 0,
+            live: false,
             volume: 0.8,
             muted: false,
             liked: false,
@@ -324,6 +327,12 @@ pub struct UiLayoutMetrics {
     pub max_scroll_y: f32,
     pub max_drawer_scroll_y: f32,
     pub video_rect: Option<Rect>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UiSearchPage {
+    pub tracks: Vec<UiTrack>,
+    pub cards: Vec<UiCard>,
 }
 
 #[derive(Clone, Debug)]
@@ -360,8 +369,7 @@ pub struct UiViewState<'a> {
     pub search_query: String,
     pub search_focused: bool,
     pub search_filter: SearchFilterTab,
-    pub search_tracks: &'a [UiTrack],
-    pub search_cards: &'a [UiCard],
+    pub search_pages: &'a [UiSearchPage],
     pub search_loading: bool,
     pub artist: Option<&'a UiArtistDetail>,
     pub collection: Option<&'a UiCollectionDetail>,
@@ -383,6 +391,8 @@ pub struct UiViewState<'a> {
     pub glass_config: GlassConfig,
     pub background_config: AppBackgroundConfig,
     pub has_custom_background: bool,
+    pub background_video: bool,
+    pub debug_terminal_open: bool,
     pub player_config: PlayerConfig,
     pub lyrics_config: LyricsConfig,
     pub audio_quality: AudioQualityPref,
@@ -392,6 +402,7 @@ pub struct UiViewState<'a> {
     pub scroll_y: f32,
     pub drawer_scroll_y: f32,
     pub hover: Option<UiAction>,
+    pub cursor: [f32; 2],
     pub preview_seek: Option<f32>,
     pub status: Option<String>,
     pub loading: bool,
@@ -432,8 +443,7 @@ impl Default for UiViewState<'_> {
             search_query: String::new(),
             search_focused: false,
             search_filter: SearchFilterTab::All,
-            search_tracks: &[],
-            search_cards: &[],
+            search_pages: &[],
             search_loading: false,
             artist: None,
             collection: None,
@@ -455,6 +465,8 @@ impl Default for UiViewState<'_> {
             glass_config: GlassConfig::default(),
             background_config: AppBackgroundConfig::default(),
             has_custom_background: false,
+            background_video: false,
+            debug_terminal_open: false,
             player_config: PlayerConfig::default(),
             lyrics_config: LyricsConfig::default(),
             audio_quality: AudioQualityPref::Auto,
@@ -464,6 +476,7 @@ impl Default for UiViewState<'_> {
             scroll_y: 0.0,
             drawer_scroll_y: 0.0,
             hover: None,
+            cursor: [-1.0; 2],
             preview_seek: None,
             status: None,
             loading: false,
@@ -582,9 +595,14 @@ pub enum UiAction {
         value: f32,
     },
     ResetGlassConfig,
+    SetGlassAntialiasing(crate::GlassAntialiasing),
+    SetGlassRenderScale(u32),
+    OpenDebugTerminal,
+    CloseDebugTerminal,
     SetBackgroundMode(AppBackgroundMode),
-    SetBackgroundBlur(f32),
-    SetBackgroundDim(f32),
+    SetBackgroundParam(BackgroundParam, f32),
+    SetBackgroundPlayback(BackgroundPlayback),
+    SetBackgroundVideoQuality(crate::BackgroundVideoQuality),
     ChooseBackgroundImage,
     ClearBackgroundImage,
     TogglePlayerOption(PlayerToggle),
@@ -608,21 +626,23 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
     let r = match &hit.action {
         UiAction::PlayTrack { .. }
         | UiAction::PlayQueueTrack(_)
-        | UiAction::SelectTab(_)
         | UiAction::ToggleGlassBool(_)
         | UiAction::TogglePlayerOption(_)
         | UiAction::ToggleLyricsGlow
         | UiAction::ToggleEqEnabled
         | UiAction::SetAudioQuality(_) => 14.0,
-        UiAction::OpenLibrarySection(_) | UiAction::OpenPlaylist(_) if hit.bounds.h <= 64.0 => 14.0,
+        UiAction::OpenLibrarySection(_) | UiAction::OpenPlaylist(_) | UiAction::SelectTab(_)
+            if hit.bounds.h <= 64.0 => 14.0,
         UiAction::SelectHomeChip(_)
         | UiAction::SelectHomeAll
         | UiAction::SelectSettingsTab(_)
         | UiAction::SetPlayerLayout(_)
         | UiAction::SetSliderStyle(_)
         | UiAction::SelectEqPreset(_)
+        | UiAction::SetGlassAntialiasing(_)
         | UiAction::SetGlassPreset(_)
         | UiAction::SetGlassStyle(_)
+        | UiAction::SetBackgroundPlayback(_)
         | UiAction::SetBackgroundMode(_)
         | UiAction::SetLyricsFont(_)
         | UiAction::SetSearchFilter(_)
@@ -650,8 +670,7 @@ pub fn hit_at(hits: &[Hit], x: f32, y: f32) -> Option<UiAction> {
             param: *param,
             value: param.from_fraction(fraction),
         },
-        UiAction::SetBackgroundBlur(_) => UiAction::SetBackgroundBlur(fraction),
-        UiAction::SetBackgroundDim(_) => UiAction::SetBackgroundDim(0.10 + fraction * 0.85),
+        UiAction::SetBackgroundParam(p, _) => UiAction::SetBackgroundParam(*p, fraction),
         UiAction::SetLyricsSize(_) => UiAction::SetLyricsSize(16.0 + fraction * 20.0),
         UiAction::SetEqBand { band, .. } => UiAction::SetEqBand {
             band: *band,
@@ -663,15 +682,11 @@ pub fn hit_at(hits: &[Hit], x: f32, y: f32) -> Option<UiAction> {
 
 pub fn same_target(a: &UiAction, b: &UiAction) -> bool {
     a == b
+        || matches!((a,b), (UiAction::SetBackgroundParam(x, _), UiAction::SetBackgroundParam(y, _)) if x == y)
         || matches!(
             (a, b),
             (UiAction::Seek(_), UiAction::Seek(_))
                 | (UiAction::Volume(_), UiAction::Volume(_))
-                | (
-                    UiAction::SetBackgroundBlur(_),
-                    UiAction::SetBackgroundBlur(_)
-                )
-                | (UiAction::SetBackgroundDim(_), UiAction::SetBackgroundDim(_))
                 | (UiAction::SetLyricsSize(_), UiAction::SetLyricsSize(_))
         )
         || matches!(
@@ -1090,17 +1105,17 @@ fn compose_app_background(scene: &mut Scene, width: f32, height: f32, state: &Ui
                 scene.solid(
                     full,
                     0.0,
-                    color(0x040508, state.background_config.dim.clamp(0.10, 0.95)),
+                    color(0x040508, state.background_config.dim.clamp(0.0, 1.0)),
                 );
             }
         }
         AppBackgroundMode::CustomImage => {
             if state.has_custom_background {
-                scene.wallpaper(full, 0.0);
+                scene.wallpaper(full, 0.0, state.background_config);
                 scene.solid(
                     full,
                     0.0,
-                    color(0x040508, state.background_config.dim.clamp(0.10, 0.95)),
+                    color(0x040508, state.background_config.dim.clamp(0.0, 1.0)),
                 );
             }
         }
@@ -1465,7 +1480,7 @@ fn compose_sidebar(
         }
         let row_r = Rect::new(rect.x + 8.0, y, rect.w - 16.0, 34.0);
         let action = UiAction::OpenPlaylist(pl.id.clone());
-        if is_hovered(&state.hover, &action) {
+        if is_card_hovered(state, row_r, &action) {
             scene.solid(row_r, 12.0, color(0xFFFFFF, 0.08));
         }
         let thumb_x = if collapsed {
@@ -2461,6 +2476,29 @@ fn compose_mood_cards(
     max_y
 }
 
+fn is_card_hovered(state: &UiViewState, bounds: Rect, action: &UiAction) -> bool {
+    bounds.contains(state.cursor[0], state.cursor[1]) && is_hovered(&state.hover, action)
+}
+
+fn begin_card_hover(scene: &mut Scene, bounds: Rect, hovered: bool, state: &UiViewState) -> Layer {
+    let previous = scene.layer();
+    if hovered {
+        scene.glass_styled(Glass {
+            bounds: bounds.inset(-4.0),
+            radius: 20.0,
+            tint: color(state.glass_config.surface_tint, 0.34),
+            lens: 14.0,
+            rim: 0.26,
+            saturation: 1.50,
+            aberration: 0.04,
+            shadow: 0.16,
+            is_side_panel: false,
+        });
+        scene.set_layer(Layer::Overlay);
+    }
+    previous
+}
+
 fn compose_library(
     scene: &mut Scene,
     hits: &mut Vec<Hit>,
@@ -2739,7 +2777,9 @@ fn compose_library(
         let cy = y + row as f32 * (row_h + 12.0);
         max_y = cy + row_h;
         if cy + row_h >= -20.0 && cy <= viewport_h + 20.0 {
+            let bounds = Rect::new(cx, cy, card_w, row_h);
             let art_r = Rect::new(cx, cy, card_w, card_w);
+            let layer = begin_card_hover(scene, bounds, is_card_hovered(state, bounds, &action), state);
             scene.solid(art_r, 16.0, color(hex, 1.0));
             let icon_s = (card_w * 0.34).clamp(28.0, 52.0);
             scene.icon(
@@ -2768,10 +2808,8 @@ fn compose_library(
                 pal.text_secondary,
                 sub,
             );
-            hits.push(Hit {
-                bounds: Rect::new(cx, cy, card_w, row_h),
-                action,
-            });
+            scene.set_layer(layer);
+            hits.push(Hit { bounds, action });
         }
         idx_total += 1;
     }
@@ -2783,9 +2821,11 @@ fn compose_library(
         let cy = y + row as f32 * (row_h + 12.0);
         max_y = cy + row_h;
         if cy + row_h >= -20.0 && cy <= viewport_h + 20.0 {
+            let bounds = Rect::new(cx, cy, card_w, row_h);
             let art_r = Rect::new(cx, cy, card_w, card_w);
             let action = UiAction::OpenPlaylist(pl.id.clone());
-            let hovered = is_hovered(&state.hover, &action);
+            let hovered = is_card_hovered(state, bounds, &action);
+            let layer = begin_card_hover(scene, bounds, hovered, state);
             scene.image(art_r, 16.0, pl.image);
             if hovered {
                 let pr = Rect::new(cx + card_w - 44.0, cy + card_w - 44.0, 34.0, 34.0);
@@ -2808,10 +2848,8 @@ fn compose_library(
                 pal.text_secondary,
                 &pl.count_text,
             );
-            hits.push(Hit {
-                bounds: Rect::new(cx, cy, card_w, row_h),
-                action,
-            });
+            scene.set_layer(layer);
+            hits.push(Hit { bounds, action });
         }
         idx_total += 1;
     }
@@ -2827,6 +2865,7 @@ fn compose_library(
         let cy = y + row as f32 * (row_h + 12.0);
         max_y = cy + row_h;
         if cy + row_h >= -20.0 && cy <= viewport_h + 20.0 {
+            let bounds = Rect::new(cx, cy, card_w, row_h);
             let art_r = Rect::new(cx, cy, card_w, card_w);
             let action = UiAction::OpenCard {
                 kind: card.kind,
@@ -2837,6 +2876,7 @@ fn compose_library(
             } else {
                 16.0
             };
+            let layer = begin_card_hover(scene, bounds, is_card_hovered(state, bounds, &action), state);
             scene.image(art_r, radius, card.image);
             let align = if card.kind == UiItemKind::Artist {
                 TextAlign::Center
@@ -2859,10 +2899,8 @@ fn compose_library(
                 pal.text_secondary,
                 &card.subtitle,
             );
-            hits.push(Hit {
-                bounds: Rect::new(cx, cy, card_w, row_h),
-                action,
-            });
+            scene.set_layer(layer);
+            hits.push(Hit { bounds, action });
         }
         idx_total += 1;
     }
@@ -3062,7 +3100,11 @@ fn compose_search(
         return y + 40.0;
     }
 
-    if state.search_tracks.is_empty() && state.search_cards.is_empty() {
+    let has_results = state
+        .search_pages
+        .iter()
+        .any(|p| !p.tracks.is_empty() || !p.cards.is_empty());
+    if !has_results {
         scene.text_styled(
             Rect::new(x0, y + 8.0, inner_w, 22.0),
             15.0,
@@ -3078,60 +3120,84 @@ fn compose_search(
         return y + 40.0;
     }
 
-    if !state.search_tracks.is_empty() {
-        scene.text_styled(
-            Rect::new(x0, y, inner_w, 26.0),
-            20.0,
-            TextWeight::Bold,
-            TextAlign::Left,
-            pal.text_primary,
-            "Songs",
-        );
-        y += 34.0;
-        for (idx, track) in state.search_tracks.iter().enumerate() {
-            let rh = 58.0;
-            if y + rh >= -20.0 && y <= viewport_h + 20.0 {
-                compose_track_row(
-                    scene,
-                    hits,
-                    Rect::new(x0, y, inner_w, rh),
-                    track,
-                    state.playback.title == track.title && !track.title.is_empty(),
-                    UiAction::PlayTrack {
-                        id: track.id.clone(),
-                        index: idx,
-                    },
-                    &state.hover,
-                    pal,
+    let mut track_index = 0usize;
+    let mut any_tracks = false;
+    let mut any_cards = false;
+    let mut last_was_tracks = false;
+
+    for page in state.search_pages {
+        if !page.tracks.is_empty() {
+            if !last_was_tracks {
+                scene.text_styled(
+                    Rect::new(x0, y, inner_w, 26.0),
+                    20.0,
+                    TextWeight::Bold,
+                    TextAlign::Left,
+                    pal.text_primary,
+                    if any_tracks { "More songs" } else { "Songs" },
                 );
+                y += 34.0;
             }
-            y += rh + 6.0;
+            for track in &page.tracks {
+                let rh = 58.0;
+                if y + rh >= -20.0 && y <= viewport_h + 20.0 {
+                    compose_track_row(
+                        scene,
+                        hits,
+                        Rect::new(x0, y, inner_w, rh),
+                        track,
+                        state.playback.title == track.title && !track.title.is_empty(),
+                        UiAction::PlayTrack {
+                            id: track.id.clone(),
+                            index: track_index,
+                        },
+                        &state.hover,
+                        pal,
+                    );
+                }
+                track_index += 1;
+                y += rh + 6.0;
+            }
+            any_tracks = true;
+            last_was_tracks = true;
         }
-        y += 18.0;
+
+        if !page.cards.is_empty() {
+            if last_was_tracks {
+                y += 18.0;
+            }
+            scene.text_styled(
+                Rect::new(x0, y, inner_w, 26.0),
+                20.0,
+                TextWeight::Bold,
+                TextAlign::Left,
+                pal.text_primary,
+                if any_cards {
+                    "More artists, albums and playlists"
+                } else {
+                    "Artists, albums and playlists"
+                },
+            );
+            y += 34.0;
+            y = compose_card_grid(
+                scene,
+                hits,
+                x0,
+                y,
+                inner_w,
+                viewport_h,
+                &page.cards,
+                state,
+                pal,
+            );
+            y += 22.0;
+            any_cards = true;
+            last_was_tracks = false;
+        }
     }
 
-    if !state.search_cards.is_empty() {
-        scene.text_styled(
-            Rect::new(x0, y, inner_w, 26.0),
-            20.0,
-            TextWeight::Bold,
-            TextAlign::Left,
-            pal.text_primary,
-            "Artists, albums and playlists",
-        );
-        y += 34.0;
-        y = compose_card_grid(
-            scene,
-            hits,
-            x0,
-            y,
-            inner_w,
-            viewport_h,
-            state.search_cards,
-            state,
-            pal,
-        );
-        y += 22.0;
+    if last_was_tracks {
+        y += 18.0;
     }
 
     if state.has_more || state.loading_more {
@@ -3656,7 +3722,8 @@ fn compose_settings(
         let label = tab.label();
         let tw = (label.len() as f32 * 8.4 + 28.0).max(88.0);
         if tx + tw > x0 + inner_w {
-            break;
+            tx = x0;
+            y += 42.0;
         }
         pill_button_base(
             scene,
@@ -3680,9 +3747,99 @@ fn compose_settings(
         SettingsTab::LiquidGlass => {
             compose_settings_glass(scene, hits, x0, y, inner_w, viewport_h, state, pal)
         }
+        SettingsTab::Graphics => {
+            use crate::GlassAntialiasing::{Off, X4, X8, X16};
+            scene.text_styled(
+                Rect::new(x0, y, inner_w, 22.0),
+                15.0,
+                TextWeight::Bold,
+                TextAlign::Left,
+                pal.text_primary,
+                "Liquid Glass anti-aliasing",
+            );
+            y += 32.0;
+            let mut x = x0;
+            for (label, quality) in [("Off", Off), ("4x", X4), ("8x", X8), ("16x", X16)] {
+                if x + 80.0 > x0 + inner_w {
+                    x = x0;
+                    y += 44.0;
+                }
+                pill_button_base(
+                    scene,
+                    hits,
+                    Rect::new(x, y, 80.0, 36.0),
+                    label,
+                    UiAction::SetGlassAntialiasing(quality),
+                    quality == state.glass_config.antialiasing,
+                    &state.hover,
+                    pal,
+                );
+                x += 88.0;
+            }
+            y += 50.0;
+            scene.text_styled(
+                Rect::new(x0, y, inner_w, 22.0),
+                15.0,
+                TextWeight::Bold,
+                TextAlign::Left,
+                pal.text_primary,
+                "Liquid Glass render resolution",
+            );
+            y += 32.0;
+            let mut x = x0;
+            for scale in [50, 60, 75, 90, 100] {
+                if x + 74.0 > x0 + inner_w {
+                    x = x0;
+                    y += 44.0;
+                }
+                pill_button_base(
+                    scene,
+                    hits,
+                    Rect::new(x, y, 74.0, 36.0),
+                    &format!("{scale}%"),
+                    UiAction::SetGlassRenderScale(scale),
+                    scale == state.glass_config.render_scale_percent,
+                    &state.hover,
+                    pal,
+                );
+                x += 82.0;
+            }
+            y += 52.0;
+            pill_button_base(
+                scene,
+                hits,
+                Rect::new(x0, y, 188.0, 36.0),
+                "Liquid Glass settings",
+                UiAction::SelectSettingsTab(SettingsTab::LiquidGlass),
+                false,
+                &state.hover,
+                pal,
+            );
+            y + 68.0
+        }
+        SettingsTab::Debug => {
+            scene.text_styled(
+                Rect::new(x0, y, inner_w, 22.0),
+                14.0,
+                TextWeight::Regular,
+                TextAlign::Left,
+                pal.text_secondary,
+                "View playback, network and renderer events with live FPS.",
+            );
+            y += 32.0;
+            let (label, action) = if state.debug_terminal_open {
+                ("Close debug terminal", UiAction::CloseDebugTerminal)
+            } else {
+                ("Open debug terminal", UiAction::OpenDebugTerminal)
+            };
+            pill_button_base(
+                scene, hits, Rect::new(x0, y, 190.0, 36.0),
+                label, action, true, &state.hover, pal,
+            );
+            y + 70.0
+        }
         SettingsTab::Background => {
-            compose_settings_background(scene, hits, x0, y, inner_w, state, pal);
-            y + 360.0
+            compose_settings_background(scene, hits, x0, y, inner_w, state, pal)
         }
         SettingsTab::PlayerLyrics => {
             compose_settings_player_lyrics(scene, hits, x0, y, inner_w, state, pal);
@@ -3863,7 +4020,7 @@ fn compose_settings_glass(
     let stage = Rect::new(x0, y, inner_w, preview_h);
     if stage.y + stage.h >= -20.0 && stage.y <= viewport_h + 20.0 {
         if state.has_custom_background {
-            scene.wallpaper(stage, 22.0);
+            scene.wallpaper(stage, 22.0, state.background_config);
         } else if state.playback.has_track || state.playback.image.is_some() {
             scene.artwork_or_image(stage, 22.0, state.playback.image);
         } else if let Some(first_card) = state
@@ -4235,7 +4392,7 @@ fn compose_settings_background(
     inner_w: f32,
     state: &UiViewState,
     pal: &Palette,
-) {
+) -> f32 {
     scene.text_styled(
         Rect::new(x0, y, inner_w, 20.0),
         14.0,
@@ -4249,6 +4406,10 @@ fn compose_settings_background(
     for mode in AppBackgroundMode::ALL {
         let label = mode.label();
         let mw = (label.len() as f32 * 8.4 + 28.0).max(110.0);
+        if mx > x0 && mx + mw > x0 + inner_w {
+            mx = x0;
+            y += 44.0;
+        }
         pill_button_base(
             scene,
             hits,
@@ -4266,69 +4427,124 @@ fn compose_settings_background(
     pill_button_base(
         scene,
         hits,
-        Rect::new(x0, y, 168.0, 38.0),
-        "Choose Image...",
+        Rect::new(x0, y, 204.0, 38.0),
+        "Choose image or video",
         UiAction::ChooseBackgroundImage,
         true,
         &state.hover,
         pal,
     );
     if state.has_custom_background {
+        let dx = if inner_w >= 300.0 {
+            214.0
+        } else {
+            y += 46.0;
+            0.0
+        };
         pill_button_base(
             scene,
             hits,
-            Rect::new(x0 + 180.0, y, 128.0, 38.0),
-            "Clear Image",
+            Rect::new(x0 + dx, y, 86.0, 38.0),
+            "Clear",
             UiAction::ClearBackgroundImage,
             false,
             &state.hover,
             pal,
         );
     }
-    y += 58.0;
+    y += 54.0;
+    let cfg = state.background_config;
+    if state.background_video {
+        let mut x = x0;
+        for (label, mode, w) in [
+            ("Loop", BackgroundPlayback::Loop, 82.0),
+            ("Reverse", BackgroundPlayback::Reverse, 98.0),
+            ("Ping-pong", BackgroundPlayback::PingPong, 116.0),
+        ] {
+            if x > x0 && x + w > x0 + inner_w {
+                x = x0;
+                y += 44.0;
+            }
+            pill_button_base(
+                scene,
+                hits,
+                Rect::new(x, y, w, 36.0),
+                label,
+                UiAction::SetBackgroundPlayback(mode),
+                cfg.playback == mode,
+                &state.hover,
+                pal,
+            );
+            x += w + 10.0;
+        }
+        y += 52.0;
+        scene.text_styled(
+            Rect::new(x0, y, inner_w, 22.0),
+            14.0,
+            TextWeight::Bold,
+            TextAlign::Left,
+            pal.text_primary,
+            "Background video quality",
+        );
+        y += 30.0;
+        x = x0;
+        for quality in [crate::BackgroundVideoQuality::Original,
+            crate::BackgroundVideoQuality::Balanced, crate::BackgroundVideoQuality::Performance] {
+            let w = 166.0;
+            if x > x0 && x + w > x0 + inner_w {
+                x = x0;
+                y += 44.0;
+            }
+            pill_button_base(
+                scene, hits, Rect::new(x, y, w, 36.0), quality.label(),
+                UiAction::SetBackgroundVideoQuality(quality), cfg.video_quality == quality,
+                &state.hover, pal,
+            );
+            x += w + 10.0;
+        }
+        y += 52.0;
+    }
 
-    let dim_card = Rect::new(x0, y, inner_w.min(540.0), 62.0);
-    scene.solid(dim_card, 14.0, pal.surface);
-    scene.text_styled(
-        Rect::new(
-            dim_card.x + 14.0,
-            dim_card.y + 10.0,
-            dim_card.w - 84.0,
-            18.0,
-        ),
-        13.5,
-        TextWeight::Bold,
-        TextAlign::Left,
-        pal.text_primary,
-        "Background Dim Opacity",
-    );
-    scene.text_styled(
-        Rect::new(
-            dim_card.x + dim_card.w - 70.0,
-            dim_card.y + 10.0,
-            56.0,
-            18.0,
-        ),
-        13.0,
-        TextWeight::Bold,
-        TextAlign::Right,
-        pal.accent,
-        format!("{}%", (state.background_config.dim * 100.0).round() as u32),
-    );
-    compose_slider(
-        scene,
-        hits,
-        Rect::new(
-            dim_card.x + 14.0,
-            dim_card.y + 34.0,
-            dim_card.w - 28.0,
-            20.0,
-        ),
-        ((state.background_config.dim - 0.10) / 0.85).clamp(0.0, 1.0),
-        UiAction::SetBackgroundDim(state.background_config.dim),
-        true,
-        pal.white,
-    );
+    let w = inner_w.min(540.0);
+    for (label, param, value) in [
+        ("Dimming", BackgroundParam::Dim, cfg.dim),
+        ("Opacity", BackgroundParam::Opacity, cfg.opacity),
+        ("Blur", BackgroundParam::Blur, cfg.blur),
+        ("Vibrance", BackgroundParam::Vibrance, cfg.vibrance),
+        ("Vignette", BackgroundParam::Vignette, cfg.vignette),
+    ] {
+        if cfg.mode != AppBackgroundMode::CustomImage && param != BackgroundParam::Dim {
+            continue;
+        }
+        scene.solid(Rect::new(x0, y, w, 62.0), 14.0, pal.surface);
+        scene.text_styled(
+            Rect::new(x0 + 14.0, y + 10.0, w - 84.0, 18.0),
+            13.5,
+            TextWeight::Bold,
+            TextAlign::Left,
+            pal.text_primary,
+            label,
+        );
+        scene.text_styled(
+            Rect::new(x0 + w - 70.0, y + 10.0, 56.0, 18.0),
+            13.0,
+            TextWeight::Bold,
+            TextAlign::Right,
+            pal.accent,
+            format!("{:.0}%", value * 100.0),
+        );
+        compose_slider(
+            scene,
+            hits,
+            Rect::new(x0 + 14.0, y + 34.0, w - 28.0, 20.0),
+            value,
+            UiAction::SetBackgroundParam(param, value),
+            true,
+            pal.white,
+        );
+        y += 72.0;
+    }
+    y + 32.0
 }
 
 fn compose_settings_player_lyrics(
@@ -4859,6 +5075,12 @@ fn compose_floating_player_dock(
     let right_cluster_w = if rect.w >= 720.0 { 268.0 } else { 196.0 };
     let mid_x = art_r.x + art_r.w + 12.0;
     let mid_w = (rect.x + rect.w - right_cluster_w - mid_x - 10.0).max(80.0);
+    let time_width = if state.playback.duration_ns >= 3_600_000_000_000 {
+        102.0_f32
+    } else {
+        72.0
+    }
+    .min(mid_w - 24.0);
     let title = if state.playback.title.is_empty() {
         "Not Playing"
     } else {
@@ -4870,7 +5092,7 @@ fn compose_floating_player_dock(
         &state.playback.artist
     };
     scene.text_styled(
-        Rect::new(mid_x, rect.y + 11.0, mid_w - 72.0, 18.0),
+        Rect::new(mid_x, rect.y + 11.0, mid_w - time_width, 18.0),
         13.5,
         TextWeight::Bold,
         TextAlign::Left,
@@ -4878,7 +5100,7 @@ fn compose_floating_player_dock(
         title,
     );
     scene.text_styled(
-        Rect::new(mid_x, rect.y + 29.0, mid_w - 72.0, 14.0),
+        Rect::new(mid_x, rect.y + 29.0, mid_w - time_width, 14.0),
         11.5,
         TextWeight::Regular,
         TextAlign::Left,
@@ -4888,10 +5110,10 @@ fn compose_floating_player_dock(
     let time_str = format!(
         "{}/{}",
         format_time(state.playback.position_ns),
-        format_time(state.playback.duration_ns)
+        format_duration(&state.playback)
     );
     scene.text_styled(
-        Rect::new(mid_x + mid_w - 72.0, rect.y + 22.0, 72.0, 14.0),
+        Rect::new(mid_x + mid_w - time_width, rect.y + 22.0, time_width, 14.0),
         11.0,
         TextWeight::Bold,
         TextAlign::Right,
@@ -5686,7 +5908,7 @@ fn compose_now_playing(
         TextWeight::Bold,
         TextAlign::Right,
         pal.text_secondary,
-        format_time(duration),
+        format_duration(&state.playback),
     );
 
     let badge_text = if !state.playback.codec_badge.is_empty() {
@@ -5789,19 +6011,21 @@ fn compose_now_playing(
         };
         let fill_w = (vol_pill.w * vol_val).clamp(62.0, vol_pill.w - 6.0);
         let inner_vol = Rect::new(vol_pill.x + 3.0, vol_pill.y + 3.0, fill_w, vol_pill.h - 6.0);
-        scene.glass_styled(Glass {
-            bounds: inner_vol,
-            radius: 14.0,
-            tint: color(
-                state.glass_config.pill_color,
-                state.glass_config.pill_opacity.clamp(0.10, 0.45),
-            ),
-            lens: 22.0,
-            rim: 0.30,
-            saturation: 1.65,
-            aberration: 0.075,
-            shadow: 0.12,
-            is_side_panel: false,
+        scene.with_opacity(0.72, |scene| {
+            scene.glass_styled(Glass {
+                bounds: inner_vol,
+                radius: 14.0,
+                tint: color(
+                    state.glass_config.pill_color,
+                    state.glass_config.pill_opacity.clamp(0.10, 0.45),
+                ),
+                lens: 17.0,
+                rim: 0.30,
+                saturation: 1.65,
+                aberration: 0.06,
+                shadow: 0.0,
+                is_side_panel: false,
+            });
         });
         scene.icon(
             Rect::new(inner_vol.x + 10.0, inner_vol.y + 6.0, 16.0, 16.0),
@@ -7282,14 +7506,99 @@ fn is_hovered(hover: &Option<UiAction>, action: &UiAction) -> bool {
     hover.as_ref().is_some_and(|h| same_target(h, action))
 }
 
+fn format_duration(playback: &UiPlayback) -> String {
+    if playback.live {
+        "LIVE".into()
+    } else if playback.duration_ns == 0 {
+        "--:--".into()
+    } else {
+        format_time(playback.duration_ns)
+    }
+}
+
 fn format_time(ns: u64) -> String {
     let seconds = ns / 1_000_000_000;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
+    if seconds >= 3600 {
+        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    } else {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hovered_library_cards_keep_content_above_glass() {
+        let playlist = UiPlaylistRef {
+            id: "playlist".into(),
+            title: "Playlist".into(),
+            image: Some(TextureId(17)),
+            ..Default::default()
+        };
+        let mut state = UiViewState {
+            route: Route::LibrarySection(LibraryFilter::Stats),
+            playlists: std::slice::from_ref(&playlist),
+            ..Default::default()
+        };
+        let bounds = Rect::new(220.0, 58.0, 1100.0, 840.0);
+        let pal = Palette::from_config(&state.glass_config, 840.0);
+        let mut scene = Scene::default();
+        let mut hits = Vec::new();
+        let actions = [
+            UiAction::OpenLibrarySection(LibraryFilter::Stats),
+            UiAction::OpenPlaylist(playlist.id.clone()),
+        ];
+        for action in actions {
+            scene.reset();
+            scene.set_layer(Layer::Base);
+            hits.clear();
+            state.hover = None;
+            compose_library(&mut scene, &mut hits, bounds, 900.0, &state, &pal);
+            let card = hits.iter().find(|hit| hit.action == action).unwrap().bounds;
+            state.cursor = [card.x + 10.0, card.y + 10.0];
+            state.hover = Some(action);
+            scene.reset();
+            scene.set_layer(Layer::Base);
+            hits.clear();
+            compose_library(&mut scene, &mut hits, bounds, 900.0, &state, &pal);
+            assert!(scene.glass.iter().any(|glass| glass.bounds == card.inset(-4.0)));
+            assert!(scene.elements.iter().any(|element| matches!(element,
+                crate::Element::Text { x, y, .. } if card.contains(*x, *y)
+            )));
+        }
+    }
+
+    #[test]
+    fn volume_fill_blends_over_the_glass_track() {
+        let mut scene = Scene::default();
+        let mut hits = Vec::new();
+        let mut state = UiViewState {
+            route: Route::NowPlaying,
+            ..Default::default()
+        };
+        state.playback.has_track = true;
+        state.playback.volume = 0.74;
+        compose_ui(&mut scene, &mut hits, 1280.0, 800.0, &state);
+        let track = hits.iter().find(|hit| matches!(hit.action, UiAction::Volume(_))).unwrap().bounds;
+        let outer = scene.glass.iter().position(|glass| glass.bounds == track).unwrap();
+        assert!(scene.glass[outer + 1..].iter().any(|glass| {
+            (0.0..1.0).contains(&glass.opacity)
+                && glass.bounds.x == track.x + 3.0
+                && glass.bounds.y == track.y + 3.0
+        }));
+    }
+
+    #[test]
+    fn playback_duration_distinguishes_long_tracks_and_live_streams() {
+        let mut playback = UiPlayback::default();
+        assert_eq!(format_duration(&playback), "--:--");
+        playback.duration_ns = 36_085_000_000_000;
+        assert_eq!(format_duration(&playback), "10:01:25");
+        playback.live = true;
+        assert_eq!(format_duration(&playback), "LIVE");
+    }
 
     #[test]
     fn dock_hit_targets_appear_after_playback_reveal() {
@@ -7344,6 +7653,190 @@ mod tests {
         assert_eq!(win_cols, 4);
         assert!(full_cols >= 7);
         assert!(win_w <= 240.0 && full_w <= 240.0);
+    }
+
+    #[test]
+    fn graphics_quality_buttons_select_their_sample_count() {
+        let mut scene = Scene::default();
+        let mut hits = Vec::new();
+        let state = UiViewState {
+            route: Route::Settings,
+            settings_tab: SettingsTab::Graphics,
+            ..UiViewState::default()
+        };
+        compose_ui(&mut scene, &mut hits, 900.0, 700.0, &state);
+        let mut samples = Vec::new();
+        for hit in &hits {
+            if let UiAction::SetGlassAntialiasing(quality) = hit.action {
+                let b = hit.bounds;
+                let selected = hit_at(&hits, b.x + b.w * 0.5, b.y + b.h * 0.5);
+                assert_eq!(selected.as_ref(), Some(&hit.action));
+                samples.push(quality.samples());
+            }
+        }
+        assert_eq!(samples, [1, 4, 8, 16]);
+    }
+
+    #[test]
+    fn video_background_controls_are_interactive() {
+        let mut scene = Scene::default();
+        let mut hits = Vec::new();
+        let state = UiViewState {
+            route: Route::Settings,
+            settings_tab: SettingsTab::Background,
+            has_custom_background: true,
+            background_video: true,
+            background_config: AppBackgroundConfig {
+                mode: AppBackgroundMode::CustomImage,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        compose_ui(&mut scene, &mut hits, 1366.0, 900.0, &state);
+        let mut sliders = 0;
+        let mut modes = 0;
+        let mut qualities = 0;
+        for hit in &hits {
+            let b = hit.bounds;
+            let action = hit_at(&hits, b.x + b.w * 0.5, b.y + b.h * 0.5);
+            match hit.action {
+                UiAction::SetBackgroundParam(p, _) => {
+                    assert_eq!(action, Some(UiAction::SetBackgroundParam(p, 0.5)));
+                    sliders += 1;
+                }
+                UiAction::SetBackgroundPlayback(_) => {
+                    assert_eq!(action.as_ref(), Some(&hit.action));
+                    modes += 1;
+                }
+                UiAction::SetBackgroundVideoQuality(_) => {
+                    assert_eq!(action.as_ref(), Some(&hit.action));
+                    qualities += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((sliders, modes, qualities), (5, 3, 3));
+    }
+
+    #[test]
+    fn search_pagination_appends_below_initial_cards() {
+        let track = |id: &str| UiTrack {
+            id: id.into(),
+            title: format!("Song {id}"),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            duration_text: "3:00".into(),
+            image: None,
+            explicit: false,
+            is_video: false,
+            artist_id: None,
+        };
+        let card = |id: &str, kind: UiItemKind| UiCard {
+            id: id.into(),
+            title: format!("Card {id}"),
+            subtitle: "Playlist".into(),
+            kind,
+            image: None,
+            badge: None,
+        };
+
+        let page0 = UiSearchPage {
+            tracks: vec![track("s1"), track("s2")],
+            cards: vec![
+                card("p1", UiItemKind::Playlist),
+                card("a1", UiItemKind::Artist),
+            ],
+        };
+        let page1 = UiSearchPage {
+            tracks: vec![track("s3"), track("s4")],
+            cards: vec![card("p2", UiItemKind::Playlist)],
+        };
+        let page2 = UiSearchPage {
+            tracks: vec![track("s5")],
+            cards: Vec::new(),
+        };
+
+        let mut scene = Scene::default();
+        let mut hits_initial = Vec::new();
+        let state_initial = UiViewState {
+            route: Route::Tab(NavTab::Search),
+            active_tab: NavTab::Search,
+            search_query: "test".into(),
+            search_pages: std::slice::from_ref(&page0),
+            has_more: true,
+            ..Default::default()
+        };
+        compose_ui(&mut scene, &mut hits_initial, 1280.0, 2200.0, &state_initial);
+
+        let card_p1_before = hits_initial
+            .iter()
+            .find(|h| {
+                matches!(
+                    &h.action,
+                    UiAction::OpenCard {
+                        kind: UiItemKind::Playlist,
+                        id,
+                    } if id == "p1"
+                )
+            })
+            .expect("initial playlist card")
+            .bounds;
+
+        let pages = vec![page0, page1, page2];
+        let mut hits_paged = Vec::new();
+        let state_paged = UiViewState {
+            route: Route::Tab(NavTab::Search),
+            active_tab: NavTab::Search,
+            search_query: "test".into(),
+            search_pages: &pages,
+            has_more: true,
+            ..Default::default()
+        };
+        compose_ui(&mut scene, &mut hits_paged, 1280.0, 2200.0, &state_paged);
+
+        let card_p1_after = hits_paged
+            .iter()
+            .find(|h| {
+                matches!(
+                    &h.action,
+                    UiAction::OpenCard {
+                        kind: UiItemKind::Playlist,
+                        id,
+                    } if id == "p1"
+                )
+            })
+            .expect("initial playlist card after pagination")
+            .bounds;
+        assert_eq!(card_p1_before, card_p1_after);
+
+        let song_s3 = hits_paged
+            .iter()
+            .find(|h| matches!(&h.action, UiAction::PlayTrack { id, index: 2 } if id == "s3"))
+            .expect("page 1 song")
+            .bounds;
+        assert!(song_s3.y > card_p1_after.y + card_p1_after.h);
+
+        let card_p2 = hits_paged
+            .iter()
+            .find(|h| {
+                matches!(
+                    &h.action,
+                    UiAction::OpenCard {
+                        kind: UiItemKind::Playlist,
+                        id,
+                    } if id == "p2"
+                )
+            })
+            .expect("page 1 playlist card")
+            .bounds;
+        assert!(card_p2.y > song_s3.y + song_s3.h);
+
+        let song_s5 = hits_paged
+            .iter()
+            .find(|h| matches!(&h.action, UiAction::PlayTrack { id, index: 4 } if id == "s5"))
+            .expect("page 2 song")
+            .bounds;
+        assert!(song_s5.y > card_p2.y + card_p2.h);
     }
 
     #[test]

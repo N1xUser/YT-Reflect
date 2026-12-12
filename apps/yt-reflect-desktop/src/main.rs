@@ -4,6 +4,7 @@ mod artwork;
 mod auth_store;
 mod backend;
 mod clipboard;
+mod diagnostics;
 mod google_auth;
 #[cfg(feature = "memory-profile")]
 mod memory_profile;
@@ -12,6 +13,7 @@ mod prefs;
 mod transport;
 mod tray;
 mod video_embed;
+mod wallpaper;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -34,13 +36,13 @@ use yt_reflect_domain::lyrics::Lyrics;
 use yt_reflect_ui::ui::{
     DrawerTab, Hit, LibraryFilter, NavTab, NowPlayingMode, Route, SearchFilterTab, UiAccountState,
     UiAction, UiArtistDetail, UiBrowsePage, UiCard, UiCollectionDetail, UiContextMenu, UiEqState,
-    UiItemKind, UiLyricLine, UiMoodCard, UiPlayback, UiPlaylistRef, UiShelf, UiTrack, UiViewState,
-    compose_ui, hit_at, hover_target_at, same_target,
+    UiItemKind, UiLyricLine, UiMoodCard, UiPlayback, UiPlaylistRef, UiSearchPage, UiShelf,
+    UiTrack, UiViewState, compose_ui, hit_at, hover_target_at, same_target,
 };
 use yt_reflect_ui::{
-    APP_NAME, AppBackgroundMode, ArtworkPixels, AudioQualityPref, Bootstrap, DrawResult,
-    GlassConfig, GraphicsInstance, PlayerToggle, Rect, Renderer, Scene, SettingsTab, Spring,
-    UiAnimState,
+    APP_NAME, AppBackgroundMode, ArtworkPixels, AudioQualityPref, BackgroundVideoQuality,
+    Bootstrap, DrawResult, GlassConfig, GraphicsInstance, PlayerToggle, Rect, Renderer, Scene,
+    SettingsTab, Spring, UiAnimState,
 };
 use model::{
     PlayQueue, QueueItem, TrackSource, album_to_ui, artist_to_ui, catalog_item_to_card,
@@ -59,6 +61,13 @@ const AUDIO_TYPES: &[&str] = &[
     "wav", "flac", "mp3", "m4a", "aac", "alac", "ogg", "oga", "mka", "webm", "aiff", "aif",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WallpaperTask {
+    Startup,
+    Import,
+    SwitchQuality,
+}
+
 enum Event {
     Audio(yt_reflect_audio::Event),
     System(souvlaki::MediaControlEvent),
@@ -75,10 +84,9 @@ enum Event {
         renderer: Box<Result<Renderer, String>>,
     },
     Picked(Vec<PathBuf>),
-    BackgroundImage {
-        path: Option<PathBuf>,
-        pixels: Option<ArtworkPixels>,
-    },
+    PickedWallpaper(Option<(PathBuf, BackgroundVideoQuality)>),
+    WallpaperReady(u64, WallpaperTask, std::io::Result<wallpaper::Asset>),
+    WallpaperFrame(u64, std::io::Result<ArtworkPixels>),
     LocalMedia {
         request: u64,
         lyrics: Lyrics,
@@ -327,6 +335,7 @@ fn advance_opacity(value: &mut f32, target: f32, step: f32) -> bool {
 }
 
 struct App {
+    diagnostics: diagnostics::Diagnostics,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     bootstrap: Option<Bootstrap>,
@@ -375,6 +384,8 @@ struct App {
     video_embed: Option<video_embed::VideoEmbed>,
     library_filter: LibraryFilter,
     custom_background: Option<ArtworkPixels>,
+    wallpaper_id: u64,
+    wallpaper_player: Option<wallpaper::Player>,
     anim: UiAnimState,
     scroll_spring: Spring,
     drawer_scroll_spring: Spring,
@@ -424,8 +435,7 @@ struct App {
     search_focused: bool,
     search_filter: SearchFilterTab,
     search_page: Option<SearchPage>,
-    search_tracks: Vec<UiTrack>,
-    search_cards: Vec<UiCard>,
+    search_pages: Vec<UiSearchPage>,
     search_loading: bool,
     artist_page: Option<ArtistPage>,
     artist_ui: Option<UiArtistDetail>,
@@ -529,6 +539,9 @@ impl App {
         anim.set_sidebar_collapsed(prefs.sidebar_collapsed);
         anim.trigger_startup_splash();
         let custom_bg_path = prefs.custom_bg_path.clone();
+        let custom_bg_original = prefs.custom_bg_original.clone();
+        let custom_bg_fps = prefs.custom_bg_fps;
+        let custom_bg_quality = prefs.background_config.video_quality;
         let ephemeral = prefs_path.is_none();
 
         let mut app = Self {
@@ -547,6 +560,7 @@ impl App {
             tray: None,
             local_media,
             prefs,
+            diagnostics: diagnostics::Diagnostics::new(!ephemeral),
             prefs_path,
             scene: Scene::default(),
             hits: Vec::new(),
@@ -580,6 +594,8 @@ impl App {
             video_embed: None,
             library_filter: LibraryFilter::All,
             custom_background: None,
+            wallpaper_id: 0,
+            wallpaper_player: None,
             anim,
             scroll_spring: Spring::new(0.0, 210.0, 28.0),
             drawer_scroll_spring: Spring::new(0.0, 170.0, 25.0),
@@ -629,8 +645,7 @@ impl App {
             search_focused: false,
             search_filter: SearchFilterTab::All,
             search_page: None,
-            search_tracks: Vec::new(),
-            search_cards: Vec::new(),
+            search_pages: Vec::new(),
             search_loading: false,
             artist_page: None,
             artist_ui: None,
@@ -660,7 +675,7 @@ impl App {
         app.rebuild_speed_dial();
         app.rebuild_local_library_lists();
         if let Some(bg_path) = custom_bg_path {
-            app.load_background_image(bg_path);
+            app.load_startup_wallpaper(bg_path, custom_bg_original, custom_bg_fps, custom_bg_quality);
         }
         if !app.ephemeral
             && let Some(session) = auth_store::load()
@@ -915,6 +930,7 @@ impl App {
         self.serial = request;
         self.current = request;
         self.play_queue.select(index);
+        self.audio.stop();
         self.standby = None;
         self.standby_failed = false;
         self.loading = true;
@@ -1200,17 +1216,36 @@ impl App {
         }
         self.picker_open = true;
         let proxy = self.proxy.clone();
+        let default_quality = self.prefs.background_config.video_quality;
         let result = std::thread::Builder::new()
             .name("yt-reflect-bg-dialog".into())
             .spawn(move || {
                 let picked = rfd::FileDialog::new()
-                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
-                    .pick_file();
-                let pixels = picked.as_deref().and_then(decode_image_file);
-                let _ = proxy.send_event(Event::BackgroundImage {
-                    path: picked,
-                    pixels,
-                });
+                    .add_filter("Images and videos", wallpaper::EXTENSIONS)
+                    .pick_file()
+                    .map(|path| {
+                        let mut quality = default_quality;
+                        if wallpaper::is_video(&path)
+                            && let Ok(probe) = wallpaper::probe_video(&path)
+                            && probe.exceeds_balanced()
+                        {
+                            let choice = rfd::MessageDialog::new()
+                                .set_title("Compress background video?")
+                                .set_description(format!(
+                                    "This video is {} × {}. Compress to 1366 × 768 at 60 FPS for smoother playback, or keep the original resolution and quality?",
+                                    probe.width, probe.height
+                                ))
+                                .set_level(rfd::MessageLevel::Info)
+                                .set_buttons(rfd::MessageButtons::YesNo)
+                                .show();
+                            quality = match choice {
+                                rfd::MessageDialogResult::Yes => BackgroundVideoQuality::Balanced,
+                                _ => BackgroundVideoQuality::Original,
+                            };
+                        }
+                        (path, quality)
+                    });
+                let _ = proxy.send_event(Event::PickedWallpaper(picked));
             });
         if let Err(error) = result {
             self.picker_open = false;
@@ -1218,19 +1253,150 @@ impl App {
         }
     }
 
-    fn load_background_image(&self, path: PathBuf) {
+    fn wallpaper_folder(&self) -> PathBuf {
+        self.prefs_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(Path::to_owned)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("YT-Reflect-Wallpapers")
+    }
+
+    fn load_startup_wallpaper(
+        &mut self,
+        path: PathBuf,
+        original: Option<PathBuf>,
+        fps: Option<f64>,
+        quality: BackgroundVideoQuality,
+    ) {
+        self.wallpaper_id += 1;
+        diagnostics::record(format_args!("Preparing background, startup=true"));
+        let id = self.wallpaper_id;
         let proxy = self.proxy.clone();
-        let _ = std::thread::Builder::new()
-            .name("yt-reflect-bg-load".into())
+        if let Err(e) = std::thread::Builder::new()
+            .name("wallpaper-load".into())
             .spawn(move || {
-                let pixels = decode_image_file(&path);
-                if pixels.is_some() {
-                    let _ = proxy.send_event(Event::BackgroundImage {
-                        path: Some(path),
-                        pixels,
-                    });
-                }
-            });
+                let result = wallpaper::load(path, original, fps, quality, id, proxy.clone());
+                let _ = proxy.send_event(Event::WallpaperReady(id, WallpaperTask::Startup, result));
+            })
+        {
+            self.status = Some(e.to_string());
+        }
+    }
+
+    fn import_wallpaper(&mut self, path: PathBuf, quality: BackgroundVideoQuality) {
+        self.wallpaper_id += 1;
+        diagnostics::record(format_args!("Preparing background, import=true"));
+        let id = self.wallpaper_id;
+        let folder = self.wallpaper_folder();
+        let proxy = self.proxy.clone();
+        self.status = Some("Preparing background...".into());
+        if let Err(e) = std::thread::Builder::new()
+            .name("wallpaper-load".into())
+            .spawn(move || {
+                let result = wallpaper::import(&path, &folder, quality, id, proxy.clone());
+                let _ = proxy.send_event(Event::WallpaperReady(id, WallpaperTask::Import, result));
+            })
+        {
+            self.status = Some(e.to_string());
+        }
+    }
+
+    fn switch_wallpaper_quality(&mut self, quality: BackgroundVideoQuality) {
+        if self.wallpaper_player.is_none() {
+            self.prefs.background_config.video_quality = quality;
+            self.save_background(&[]);
+            return;
+        }
+        if quality == self.prefs.background_config.video_quality {
+            if self
+                .wallpaper_player
+                .as_ref()
+                .is_some_and(|p| p.id != self.wallpaper_id)
+            {
+                self.wallpaper_id += 1;
+                self.status = None;
+            }
+            return;
+        }
+        let original = self
+            .prefs
+            .custom_bg_original
+            .as_ref()
+            .filter(|p| p.is_file())
+            .cloned();
+        let (source, keep_original) = if let Some(orig) = original {
+            (orig.clone(), Some(orig))
+        } else if quality == BackgroundVideoQuality::Original {
+            self.status = Some("Original quality requires re-importing the source video.".into());
+            return;
+        } else if let Some(current) = self
+            .prefs
+            .custom_bg_path
+            .as_ref()
+            .filter(|p| p.is_file())
+            .cloned()
+        {
+            (current, None)
+        } else {
+            self.status = Some("Original quality requires re-importing the source video.".into());
+            return;
+        };
+
+        self.wallpaper_id += 1;
+        diagnostics::record(format_args!("Preparing background quality={quality:?}"));
+        let id = self.wallpaper_id;
+        let folder = self.wallpaper_folder();
+        let proxy = self.proxy.clone();
+        self.status = Some(format!("Preparing {}...", quality.label()));
+        if let Err(e) = std::thread::Builder::new()
+            .name("wallpaper-quality".into())
+            .spawn(move || {
+                let result =
+                    wallpaper::transcode(&source, &folder, quality, keep_original, id, proxy.clone());
+                let _ = proxy.send_event(Event::WallpaperReady(
+                    id,
+                    WallpaperTask::SwitchQuality,
+                    result,
+                ));
+            })
+        {
+            self.status = Some(e.to_string());
+        }
+    }
+
+    fn remove_managed_wallpaper(&self, path: &Path) {
+        if path.parent() == Some(self.wallpaper_folder().as_path())
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("wallpaper-"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn save_background(&mut self, old: &[Option<PathBuf>]) {
+        if let Some(path) = &self.prefs_path
+            && let Err(e) = self.prefs.save(path)
+        {
+            self.status = Some(format!("Could not save background ({e})"));
+            return;
+        }
+        for path in old.iter().flatten() {
+            if self.prefs.custom_bg_path.as_deref() == Some(path.as_path())
+                || self.prefs.custom_bg_original.as_deref() == Some(path.as_path())
+            {
+                continue;
+            }
+            self.remove_managed_wallpaper(path);
+        }
+    }
+
+    fn show_wallpaper(&mut self, art: ArtworkPixels) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_background_image(Some(&art));
+        }
+        self.custom_background = Some(art);
     }
 
     fn reset_scroll(&mut self) {
@@ -1508,10 +1674,11 @@ impl App {
 
     fn trigger_search(&mut self) {
         let query = self.search_query.trim().to_owned();
+        self.loading_more = false;
+        self.search_page = None;
+        self.search_pages.clear();
+        self.reset_scroll();
         if query.is_empty() {
-            self.search_page = None;
-            self.search_tracks.clear();
-            self.search_cards.clear();
             self.search_loading = false;
             return;
         }
@@ -1861,12 +2028,7 @@ impl App {
                 }
             }
             UiAction::Seek(fraction) => {
-                let dur = self.audio.snapshot().duration_ns.or_else(|| {
-                    self.play_queue
-                        .current_item()
-                        .and_then(|t| t.duration_secs)
-                        .map(|s| s.saturating_mul(1_000_000_000))
-                });
+                let dur = self.track_duration(self.audio.snapshot());
                 if let Some(duration) = dur {
                     self.seek((duration as f64 * f64::from(fraction.clamp(0.0, 1.0))) as u64);
                 }
@@ -2106,9 +2268,11 @@ impl App {
             UiAction::ClearSearch => {
                 self.search_query.clear();
                 self.search_page = None;
-                self.search_tracks.clear();
-                self.search_cards.clear();
+                self.search_pages.clear();
                 self.search_loading = false;
+                self.loading_more = false;
+                self.search_epoch = self.search_epoch.wrapping_add(1);
+                self.reset_scroll();
                 self.search_focused = true;
             }
             UiAction::SubmitSearch => self.trigger_search(),
@@ -2180,8 +2344,29 @@ impl App {
                 self.context_menu = None;
                 self.open_album(album_id);
             }
+            UiAction::OpenDebugTerminal => {
+                match self.diagnostics.open() {
+                    Ok(()) => self.status = None,
+                    Err(error) => self.status = Some(format!("Could not open debug terminal ({error})")),
+                }
+            }
+            UiAction::CloseDebugTerminal => self.diagnostics.close(),
+            UiAction::SetGlassRenderScale(scale) => {
+                self.prefs.glass_config.render_scale_percent = scale;
+                diagnostics::record(format_args!("Liquid Glass render scale {scale}%"));
+                self.checkpoint();
+            }
+            UiAction::SetGlassAntialiasing(quality) => {
+                self.prefs.glass_config.antialiasing = quality;
+                diagnostics::record(format_args!("Liquid Glass antialiasing set to {} sample(s)", quality.samples()));
+                self.checkpoint();
+            }
             UiAction::SetGlassPreset(preset) => {
-                self.prefs.glass_config = GlassConfig::from_preset(preset);
+                self.prefs.glass_config = GlassConfig {
+                    antialiasing: self.prefs.glass_config.antialiasing,
+                    render_scale_percent: self.prefs.glass_config.render_scale_percent,
+                    ..GlassConfig::from_preset(preset)
+                };
                 self.status = Some(format!("Glass preset: {}", preset.label()));
             }
             UiAction::SetGlassStyle(style) => {
@@ -2206,29 +2391,43 @@ impl App {
                     .apply_param(param, mapped);
             }
             UiAction::ResetGlassConfig => {
-                self.prefs.glass_config = GlassConfig::default();
+                self.prefs.glass_config = GlassConfig {
+                    antialiasing: self.prefs.glass_config.antialiasing,
+                    render_scale_percent: self.prefs.glass_config.render_scale_percent,
+                    ..GlassConfig::default()
+                };
                 self.status = Some("Glass settings reset to Crystal".into());
             }
             UiAction::SetBackgroundMode(mode) => {
                 self.prefs.background_config.mode = mode;
+                self.save_background(&[]);
             }
-            UiAction::SetBackgroundBlur(value) => {
-                self.prefs.background_config.blur = value.clamp(0.0, 1.0);
+            UiAction::SetBackgroundPlayback(mode) => {
+                self.prefs.background_config.playback = mode;
+                self.save_background(&[]);
             }
-            UiAction::SetBackgroundDim(value) => {
-                self.prefs.background_config.dim = value.clamp(0.0, 1.0);
+            UiAction::SetBackgroundVideoQuality(quality) => {
+                self.switch_wallpaper_quality(quality);
+            }
+            UiAction::SetBackgroundParam(param, value) => {
+                self.prefs.background_config.set(param, value);
             }
             UiAction::ChooseBackgroundImage => self.choose_background_image(),
             UiAction::ClearBackgroundImage => {
                 self.custom_background = None;
-                self.prefs.custom_bg_path = None;
+                self.wallpaper_id += 1;
+                self.wallpaper_player = None;
+                let old_path = self.prefs.custom_bg_path.take();
+                let old_orig = self.prefs.custom_bg_original.take();
+                self.prefs.custom_bg_fps = None;
                 if self.prefs.background_config.mode == AppBackgroundMode::CustomImage {
                     self.prefs.background_config.mode = AppBackgroundMode::Solid;
                 }
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_background_image(None);
                 }
-                self.status = Some("Background image cleared".into());
+                self.status = Some("Background cleared".into());
+                self.save_background(&[old_path, old_orig]);
             }
             UiAction::TogglePlayerOption(toggle) => {
                 self.prefs.player_config.apply_toggle(toggle);
@@ -2559,7 +2758,7 @@ impl App {
             && snapshot.request == self.current
             && !self.standby_failed
             && self.standby.is_none()
-            && snapshot.duration_ns.is_none_or(|duration| {
+            && snapshot.duration_ns.is_some_and(|duration| {
                 duration.saturating_sub(snapshot.position_ns)
                     <= (self.prefs.crossfade_ms + 4000) * 1_000_000
             })
@@ -2639,6 +2838,7 @@ impl App {
     }
 
     fn handle_backend_event(&mut self, event: BackendEvent) {
+        diagnostics::record(format_args!("Backend {}", event.kind()));
         match event {
             BackendEvent::Home {
                 epoch,
@@ -2830,6 +3030,7 @@ impl App {
             }
             BackendEvent::Search { epoch, result } if epoch == self.search_epoch => {
                 self.search_loading = false;
+                self.loading_more = false;
                 match result {
                     Ok(page) => {
                         self.index_catalog_items(&page.items);
@@ -2845,8 +3046,11 @@ impl App {
                                 }
                             }
                         }
-                        self.search_tracks = tracks;
-                        self.search_cards = cards;
+                        self.search_pages = if tracks.is_empty() && cards.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![UiSearchPage { tracks, cards }]
+                        };
                         self.search_page = Some(page);
                         self.status = None;
                     }
@@ -2858,23 +3062,31 @@ impl App {
             BackendEvent::SearchMore { epoch, result } if epoch == self.search_epoch => {
                 self.search_loading = false;
                 self.loading_more = false;
-                if let Ok(more) = result {
-                    self.index_catalog_items(&more.items);
-                    for item in &more.items {
-                        match item {
-                            CatalogItem::Song(track) => {
-                                self.search_tracks
-                                    .push(track_to_ui(track, &mut self.artwork));
-                            }
-                            other => {
-                                self.search_cards
-                                    .push(catalog_item_to_card(other, &mut self.artwork));
+                match result {
+                    Ok(more) => {
+                        self.index_catalog_items(&more.items);
+                        let mut tracks = Vec::new();
+                        let mut cards = Vec::new();
+                        for item in &more.items {
+                            match item {
+                                CatalogItem::Song(track) => {
+                                    tracks.push(track_to_ui(track, &mut self.artwork));
+                                }
+                                other => {
+                                    cards.push(catalog_item_to_card(other, &mut self.artwork));
+                                }
                             }
                         }
+                        if !tracks.is_empty() || !cards.is_empty() {
+                            self.search_pages.push(UiSearchPage { tracks, cards });
+                        }
+                        if let Some(page) = &mut self.search_page {
+                            page.items.extend(more.items);
+                            page.continuation = more.continuation;
+                        }
                     }
-                    if let Some(page) = &mut self.search_page {
-                        page.items.extend(more.items);
-                        page.continuation = more.continuation;
+                    Err(err) => {
+                        self.status = Some(format!("Could not load more results: {err}"));
                     }
                 }
             }
@@ -3306,6 +3518,26 @@ impl App {
         }
     }
 
+    fn is_live_track(&self) -> bool {
+        self.resolved_stream.as_ref().is_some_and(|stream| {
+            stream.mime_type == "application/vnd.apple.mpegurl"
+        })
+    }
+
+    fn track_duration(&self, snapshot: Snapshot) -> Option<u64> {
+        if self.is_live_track() {
+            return None;
+        }
+        snapshot.duration_ns
+            .filter(|&duration| snapshot.request == self.current && duration > 0)
+            .or_else(|| self.resolved_stream.as_ref()?.duration_ms
+                .filter(|&ms| ms > 0)
+                .map(|ms| ms.saturating_mul(1_000_000)))
+            .or_else(|| self.play_queue.current_item()?.duration_secs
+                .filter(|&secs| secs > 0)
+                .map(|secs| secs.saturating_mul(1_000_000_000)))
+    }
+
     fn build_ui_state(&mut self) -> UiViewState<'_> {
         let snapshot = if self.loaded {
             self.audio.snapshot()
@@ -3315,7 +3547,7 @@ impl App {
         let current_item = self.play_queue.current_item().cloned();
         let has_track = current_item.is_some();
 
-        let (title, artist, album, artist_id, image, liked, fallback_dur_ns) =
+        let (title, artist, album, artist_id, image, liked) =
             if let Some(item) = &current_item {
                 let title = self
                     .metadata
@@ -3337,19 +3569,7 @@ impl App {
                     .unwrap_or_else(|| item.album.clone());
                 let img = self.artwork.request_thumb(item.thumbnail_url.as_deref());
                 let liked = self.prefs.is_liked(&item.id);
-                let dur = item
-                    .duration_secs
-                    .map(|s| s.saturating_mul(1_000_000_000))
-                    .unwrap_or(0);
-                (
-                    title,
-                    artist,
-                    album,
-                    item.artist_id.clone(),
-                    img,
-                    liked,
-                    dur,
-                )
+                (title, artist, album, item.artist_id.clone(), img, liked)
             } else {
                 (
                     String::new(),
@@ -3358,7 +3578,6 @@ impl App {
                     None,
                     None,
                     false,
-                    0,
                 )
             };
 
@@ -3378,7 +3597,8 @@ impl App {
             playing: snapshot.playing,
             buffering: self.loading || snapshot.buffering,
             position_ns: snapshot.position_ns,
-            duration_ns: snapshot.duration_ns.unwrap_or(fallback_dur_ns),
+            duration_ns: self.track_duration(snapshot).unwrap_or(0),
+            live: self.is_live_track(),
             volume: self.prefs.volume,
             muted: snapshot.muted,
             liked,
@@ -3515,8 +3735,7 @@ impl App {
             search_query: self.search_query.clone(),
             search_focused: self.search_focused,
             search_filter: self.search_filter,
-            search_tracks: &self.search_tracks,
-            search_cards: &self.search_cards,
+            search_pages: &self.search_pages,
             search_loading: self.search_loading,
             artist: self.artist_ui.as_ref(),
             collection: self.collection_ui.as_ref(),
@@ -3535,7 +3754,9 @@ impl App {
             context_menu: self.context_menu.clone(),
             glass_config: self.prefs.glass_config,
             background_config: self.prefs.background_config,
-            has_custom_background: self.custom_background.is_some(),
+            has_custom_background: self.custom_background.is_some() || self.prefs.custom_bg_path.is_some(),
+            background_video: self.wallpaper_player.is_some(),
+            debug_terminal_open: self.diagnostics.is_open(),
             player_config: self.prefs.player_config,
             lyrics_config: self.prefs.lyrics_config,
             audio_quality: self.prefs.audio_quality,
@@ -3545,6 +3766,7 @@ impl App {
             scroll_y: self.scroll_y,
             drawer_scroll_y: self.drawer_scroll_y,
             hover: self.hover.clone(),
+            cursor: self.cursor,
             preview_seek,
             status: self.status.clone(),
             loading: self.loading,
@@ -3658,6 +3880,7 @@ impl App {
         self.artwork.ensure_visible(renderer.missing_images());
         match draw_result {
             DrawResult::Presented => {
+                self.diagnostics.frame();
                 #[cfg(feature = "memory-profile")]
                 {
                     let (bytes, count) = self.artwork.profile_bytes();
@@ -3710,6 +3933,7 @@ impl App {
                 }
             }
             DrawResult::SurfaceLost => {
+                diagnostics::record(format_args!("Graphics surface lost, reinitializing"));
                 self.release_graphics();
                 self.redraw();
             }
@@ -3793,6 +4017,7 @@ impl ApplicationHandler<Event> for App {
                         if let Some(bg) = &self.custom_background {
                             renderer.set_background_image(Some(bg));
                         }
+                        diagnostics::record(format_args!("GPU renderer ready"));
                         self.renderer = Some(renderer);
                     }
                     Err(error) => {
@@ -3809,6 +4034,10 @@ impl ApplicationHandler<Event> for App {
             Event::Audio(yt_reflect_audio::Event::Loaded { request, info })
                 if request == self.current =>
             {
+                diagnostics::record(format_args!(
+                    "Audio ready for request {request}, codec {:?}, rate {}, duration {:?} ns",
+                    info.codec, info.sample_rate, info.duration_ns
+                ));
                 self.accept_track(request, info);
             }
             Event::Audio(yt_reflect_audio::Event::Prepared { request, info }) => {
@@ -3821,6 +4050,7 @@ impl ApplicationHandler<Event> for App {
             Event::Audio(yt_reflect_audio::Event::Failed { request, message })
                 if request == self.current =>
             {
+                diagnostics::record(format_args!("Audio failed for request {request}"));
                 let is_403 = message.contains("403") || message.contains("Forbidden");
                 if is_403
                     && self.stream_retry_offset < 5
@@ -3877,18 +4107,81 @@ impl ApplicationHandler<Event> for App {
                 event_loop.exit();
                 return;
             }
-            Event::BackgroundImage { path, pixels } => {
+            Event::PickedWallpaper(picked) => {
                 self.picker_open = false;
-                if let Some(art) = pixels {
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.set_background_image(Some(&art));
+                if let Some((path, quality)) = picked {
+                    self.import_wallpaper(path, quality);
+                }
+            }
+            Event::WallpaperReady(id, task, result) => {
+                if id != self.wallpaper_id {
+                    if let Ok(asset) = result {
+                        if task != WallpaperTask::Startup {
+                            self.remove_managed_wallpaper(&asset.path);
+                        }
+                        if task == WallpaperTask::Import
+                            && let Some(orig) = asset.original
+                        {
+                            self.remove_managed_wallpaper(&orig);
+                        }
                     }
-                    self.custom_background = Some(art);
-                    self.prefs.custom_bg_path = path;
-                    self.prefs.background_config.mode = AppBackgroundMode::CustomImage;
-                    self.status = Some("Custom background applied".into());
-                } else if path.is_some() {
-                    self.status = Some("Could not decode background image".into());
+                    return;
+                }
+                match result {
+                    Ok(asset) => {
+                        self.wallpaper_player = asset.video;
+                        self.show_wallpaper(asset.first);
+                        diagnostics::record(format_args!(
+                            "Background ready, video={}",
+                            self.wallpaper_player.is_some()
+                        ));
+                        match task {
+                            WallpaperTask::Import => {
+                                let old_path = self.prefs.custom_bg_path.replace(asset.path);
+                                let old_orig = std::mem::replace(
+                                    &mut self.prefs.custom_bg_original,
+                                    asset.original,
+                                );
+                                self.prefs.custom_bg_fps = asset.fps;
+                                self.prefs.background_config.video_quality = asset.quality;
+                                self.prefs.background_config.mode = AppBackgroundMode::CustomImage;
+                                self.status = Some("Custom background applied".into());
+                                self.save_background(&[old_path, old_orig]);
+                            }
+                            WallpaperTask::SwitchQuality => {
+                                let old_path = self.prefs.custom_bg_path.replace(asset.path);
+                                self.prefs.custom_bg_fps = asset.fps;
+                                self.prefs.background_config.video_quality = asset.quality;
+                                self.status =
+                                    Some(format!("Background quality: {}", asset.quality.label()));
+                                self.save_background(&[old_path]);
+                            }
+                            WallpaperTask::Startup => {}
+                        }
+                    }
+                    Err(e) => {
+                        diagnostics::record(format_args!("Background could not be loaded"));
+                        let prefix = if task == WallpaperTask::SwitchQuality {
+                            "Could not change background quality"
+                        } else {
+                            "Could not load background"
+                        };
+                        self.status = Some(format!("{prefix} ({e})"));
+                    }
+                }
+            }
+            Event::WallpaperFrame(id, frame) => {
+                if let Some(player) = &mut self.wallpaper_player
+                    && id == player.id
+                {
+                    player.pending = false;
+                    match frame {
+                        Ok(art) => self.show_wallpaper(art),
+                        Err(e) => {
+                            self.wallpaper_player = None;
+                            self.status = Some(e.to_string());
+                        }
+                    }
                 }
             }
             _ => {}
@@ -4043,6 +4336,12 @@ impl ApplicationHandler<Event> for App {
                         self.pressed = target;
                     }
                 } else {
+                    if matches!(
+                        self.drag_slider,
+                        Some((_, UiAction::SetBackgroundParam(..)))
+                    ) {
+                        self.save_background(&[]);
+                    }
                     let was_slider = self.drag_slider.take().is_some();
                     if let Some(pressed) = self.pressed.take() {
                         if was_slider {
@@ -4232,6 +4531,21 @@ impl ApplicationHandler<Event> for App {
         let collection_animating = self.collection_ui.is_some()
             && advance_opacity(&mut self.collection_opacity, 1.0, dt / 0.24);
         let ui_animating = self.anim.tick(dt, playing);
+        let wallpaper_deadline = if !self.hidden
+            && self.renderer.is_some()
+            && self.prefs.background_config.mode == AppBackgroundMode::CustomImage
+            && let Some(player) = &mut self.wallpaper_player
+        {
+            player.update(self.prefs.background_config.playback)
+        } else {
+            None
+        };
+        let was_open = self.diagnostics.is_open();
+        let diagnostics_deadline = self.diagnostics.tick(self.audio.snapshot(), self.hidden);
+        if was_open != self.diagnostics.is_open() {
+            self.redraw();
+        }
+        let next_deadline = wallpaper_deadline.into_iter().chain(diagnostics_deadline).min();
         let update = self.loading
             || self.search_loading
             || self.account_syncing
@@ -4256,14 +4570,17 @@ impl ApplicationHandler<Event> for App {
                 .map_or(Duration::from_millis(16), |refresh| {
                     Duration::from_nanos(1_000_000_000_000 / u64::from(refresh.max(24_000)))
                 });
+            let next = Instant::now()
+                + if self.hidden {
+                    Duration::from_millis(200)
+                } else {
+                    frame
+                };
             event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now()
-                    + if self.hidden {
-                        Duration::from_millis(200)
-                    } else {
-                        frame
-                    },
+                next_deadline.map_or(next, |d| d.min(next)),
             ));
+        } else if let Some(deadline) = next_deadline {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
@@ -4271,6 +4588,14 @@ impl ApplicationHandler<Event> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.checkpoint();
+        diagnostics::record(format_args!("YT-Reflect session ended"));
+        if self.ephemeral {
+            self.wallpaper_player = None;
+            let old_path = self.prefs.custom_bg_path.take();
+            let old_orig = self.prefs.custom_bg_original.take();
+            self.prefs.custom_bg_fps = None;
+            self.save_background(&[old_path, old_orig]);
+        }
         self.tray = None;
         self.transport = None;
         self.audio.shutdown();
@@ -4297,8 +4622,7 @@ fn is_slider_action(action: &UiAction) -> bool {
             | UiAction::Volume(_)
             | UiAction::SetGlassParam { .. }
             | UiAction::SetSidePanelParam { .. }
-            | UiAction::SetBackgroundBlur(_)
-            | UiAction::SetBackgroundDim(_)
+            | UiAction::SetBackgroundParam(..)
             | UiAction::SetLyricsSize(_)
             | UiAction::SetEqBand { .. }
     )
@@ -4317,25 +4641,13 @@ fn slider_action_with_fraction(template: &UiAction, fraction: f32) -> UiAction {
             param: *param,
             value: f,
         },
-        UiAction::SetBackgroundBlur(_) => UiAction::SetBackgroundBlur(f),
-        UiAction::SetBackgroundDim(_) => UiAction::SetBackgroundDim(f),
+        UiAction::SetBackgroundParam(param, _) => UiAction::SetBackgroundParam(*param, f),
         UiAction::SetLyricsSize(_) => UiAction::SetLyricsSize(f),
         UiAction::SetEqBand { band, .. } => UiAction::SetEqBand {
             band: *band,
             gain: -12.0 + f * 24.0,
         },
         other => other.clone(),
-    }
-}
-
-fn decode_image_file(path: &Path) -> Option<ArtworkPixels> {
-    let file = File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    const MAX_BG: u64 = 16 * 1024 * 1024;
-    if file.take(MAX_BG + 1).read_to_end(&mut bytes).is_ok() && bytes.len() as u64 <= MAX_BG {
-        ArtworkPixels::decode_with_max(&bytes, 1920)
-    } else {
-        None
     }
 }
 
@@ -4541,6 +4853,8 @@ fn parse_launch_options(args: Vec<OsString>) -> LaunchOptions {
                     initial_settings_tab = match tab_str.as_str() {
                         "account" | "google" | "auth" => Some(SettingsTab::Account),
                         "glass" | "liquid" => Some(SettingsTab::LiquidGlass),
+                        "graphics" => Some(SettingsTab::Graphics),
+                        "debug" => Some(SettingsTab::Debug),
                         "background" | "bg" => Some(SettingsTab::Background),
                         "player" | "lyrics" => Some(SettingsTab::PlayerLyrics),
                         "audio" | "eq" | "equalizer" => Some(SettingsTab::Equalizer),
@@ -4575,6 +4889,34 @@ fn parse_launch_options(args: Vec<OsString>) -> LaunchOptions {
     }
 }
 
+fn instance_lock(path: &Path) -> std::io::Result<Option<File>> {
+    use std::fs::TryLockError;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+#[test]
+fn instance_lock_releases_on_exit() {
+    let path = std::env::temp_dir().join(format!("yt-reflect-{}.lock", getrandom::u64().unwrap()));
+    let first = instance_lock(&path).unwrap().unwrap();
+    assert!(instance_lock(&path).unwrap().is_none());
+    drop(first);
+    assert!(instance_lock(&path).unwrap().is_some());
+    std::fs::remove_file(path).unwrap();
+}
+
 fn launch(args: Vec<OsString>) -> Result<(), String> {
     if args.iter().any(|arg| arg == "--help") {
         println!(
@@ -4606,6 +4948,18 @@ fn launch(args: Vec<OsString>) -> Result<(), String> {
     }
 
     let options = parse_launch_options(args);
+    let _instance = if options.smoke {
+        None
+    } else {
+        let path = prefs::location()
+            .map(|path| path.with_file_name("instance.lock"))
+            .unwrap_or_else(|| std::env::temp_dir().join("yt-reflect-instance.lock"));
+        let lock = instance_lock(&path).map_err(|err| err.to_string())?;
+        if tray::show_existing() || lock.is_none() {
+            return Ok(());
+        }
+        lock
+    };
     let started = Instant::now();
     let event_loop = EventLoop::<Event>::with_user_event()
         .build()
@@ -4627,6 +4981,12 @@ fn launch(args: Vec<OsString>) -> Result<(), String> {
     }
     if let Some(tab) = options.initial_settings_tab {
         app.settings_tab = tab;
+    }
+    if app.smoke && app.settings_tab == SettingsTab::Graphics {
+        app.prefs.background_config.mode = AppBackgroundMode::CustomImage;
+        app.prefs.background_config.blur = 1.0;
+        app.prefs.glass_config.antialiasing = yt_reflect_ui::GlassAntialiasing::X16;
+        app.custom_background = Some(yt_reflect_ui::app_logo());
     }
     app.bootstrap_online_feeds();
 
@@ -4678,6 +5038,7 @@ fn main() {
     #[cfg(feature = "memory-profile")]
     memory_profile::finish();
     if let Err(error) = result {
+        diagnostics::record(format_args!("Application stopped with an error"));
         eprintln!("{APP_NAME}: {error}");
         std::process::exit(1);
     }

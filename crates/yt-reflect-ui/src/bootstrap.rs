@@ -100,6 +100,7 @@ impl Raster<'_> {
                     bounds,
                     radius,
                     opacity,
+                    ..
                 }
                 | Element::Image {
                     bounds,

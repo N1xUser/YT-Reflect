@@ -196,10 +196,38 @@ pub enum BackendEvent {
     },
 }
 
+impl BackendEvent {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Home { .. } => "Home",
+            Self::HomeMore { .. } => "HomeMore",
+            Self::Radio { .. } => "Radio",
+            Self::Explore { .. } => "Explore",
+            Self::MoodPreview { .. } => "MoodPreview",
+            Self::Browse { .. } => "Browse",
+            Self::BrowseMore { .. } => "BrowseMore",
+            Self::Search { .. } => "Search",
+            Self::SearchMore { .. } => "SearchMore",
+            Self::Artist { .. } => "Artist",
+            Self::Album { .. } => "Album",
+            Self::Playlist { .. } => "Playlist",
+            Self::PlaylistMore { .. } => "PlaylistMore",
+            Self::NextQueue { .. } => "NextQueue",
+            Self::Stream { .. } => "Stream",
+            Self::Lyrics { .. } => "Lyrics",
+            Self::AccountInfo { .. } => "AccountInfo",
+            Self::LibrarySynced(..) => "LibrarySynced",
+            Self::PlaylistCreated { .. } => "PlaylistCreated",
+            Self::WriteStatus { .. } => "WriteStatus",
+        }
+    }
+}
+
 pub struct Backend {
     client: InnertubeClient,
     browse_tx: mpsc::Sender<BackendJob>,
     stream_tx: mpsc::Sender<StreamJob>,
+    prefetch_tx: mpsc::Sender<StreamJob>,
 }
 
 impl Backend {
@@ -238,36 +266,45 @@ impl Backend {
                 .map_err(|e| e.to_string())?;
         }
 
-        let (stream_tx, stream_rx) = mpsc::channel::<StreamJob>();
-        let stream_client = client.clone();
-        let stream_emit = Arc::clone(&emit);
-        thread::Builder::new()
-            .name("yt-reflect-stream-resolve".into())
-            .spawn(move || {
-                while let Ok(job) = stream_rx.recv() {
-                    let StreamJob::Resolve {
-                        request,
-                        prefetch,
-                        video_id,
-                        quality_mode,
-                        client_offset,
-                    } = job;
-                    let result = stream_client
-                        .resolve_audio_stream_with_options(&video_id, quality_mode, client_offset)
-                        .map_err(|e| e.to_string());
-                    stream_emit(BackendEvent::Stream {
-                        request,
-                        prefetch,
-                        result,
-                    });
-                }
-            })
-            .map_err(|e| e.to_string())?;
+        let stream_worker = |name: &str| -> Result<_, String> {
+            let (tx, stream_rx) = mpsc::channel::<StreamJob>();
+            let stream_client = client.clone();
+            let stream_emit = Arc::clone(&emit);
+            thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    while let Ok(first) = stream_rx.recv() {
+                        let job = stream_rx.try_iter().last().unwrap_or(first);
+                        let StreamJob::Resolve {
+                            request,
+                            prefetch,
+                            video_id,
+                            quality_mode,
+                            client_offset,
+                        } = job;
+                        crate::diagnostics::record(format_args!("Resolving audio request {request}, prefetch={prefetch}"));
+                        let result = stream_client
+                            .resolve_audio_stream_with_options(&video_id, quality_mode, client_offset)
+                            .map_err(|e| e.to_string());
+                        crate::diagnostics::record(format_args!("Audio source request {request} complete, success={}", result.is_ok()));
+                        stream_emit(BackendEvent::Stream {
+                            request,
+                            prefetch,
+                            result,
+                        });
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(tx)
+        };
+        let stream_tx = stream_worker("yt-reflect-stream-resolve")?;
+        let prefetch_tx = stream_worker("yt-reflect-stream-prefetch")?;
 
         Ok(Self {
             client,
             browse_tx,
             stream_tx,
+            prefetch_tx,
         })
     }
 
@@ -295,7 +332,12 @@ impl Backend {
         quality_mode: u8,
         client_offset: usize,
     ) {
-        let _ = self.stream_tx.send(StreamJob::Resolve {
+        let tx = if prefetch {
+            &self.prefetch_tx
+        } else {
+            &self.stream_tx
+        };
+        let _ = tx.send(StreamJob::Resolve {
             request,
             prefetch,
             video_id,

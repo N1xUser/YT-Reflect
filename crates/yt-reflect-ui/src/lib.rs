@@ -258,6 +258,8 @@ impl SidePanelGlassConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlassConfig {
+    pub antialiasing: GlassAntialiasing,
+    pub render_scale_percent: u32,
     pub preset: GlassPreset,
     pub style: GlassStyle,
     pub blur_radius: f32,
@@ -286,6 +288,28 @@ pub struct GlassConfig {
     pub edge_blur_strength: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassAntialiasing {
+    Off,
+    #[default]
+    X4,
+    X8,
+    X16,
+}
+
+impl GlassAntialiasing {
+    pub fn samples(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::X4 => 4,
+            Self::X8 => 8,
+            Self::X16 => 16,
+        }
+    }
+}
+
+pub(crate) const DEFAULT_GLASS_RENDER_SCALE: u32 = 75;
+
 impl Default for GlassConfig {
     fn default() -> Self {
         Self::from_preset(GlassPreset::Crystal)
@@ -297,6 +321,8 @@ impl GlassConfig {
         match preset {
             GlassPreset::Crystal => Self {
                 preset,
+                antialiasing: GlassAntialiasing::default(),
+                render_scale_percent: DEFAULT_GLASS_RENDER_SCALE,
                 style: GlassStyle::Liquid,
                 blur_radius: 0.34,
                 transparency: 0.43,
@@ -325,6 +351,8 @@ impl GlassConfig {
             },
             GlassPreset::Frosted => Self {
                 preset,
+                antialiasing: GlassAntialiasing::default(),
+                render_scale_percent: DEFAULT_GLASS_RENDER_SCALE,
                 style: GlassStyle::Blur,
                 blur_radius: 2.10,
                 transparency: 0.42,
@@ -353,6 +381,8 @@ impl GlassConfig {
             },
             GlassPreset::Smoked => Self {
                 preset,
+                antialiasing: GlassAntialiasing::default(),
+                render_scale_percent: DEFAULT_GLASS_RENDER_SCALE,
                 style: GlassStyle::Liquid,
                 blur_radius: 1.45,
                 transparency: 0.58,
@@ -381,6 +411,8 @@ impl GlassConfig {
             },
             GlassPreset::UltraClear => Self {
                 preset,
+                antialiasing: GlassAntialiasing::default(),
+                render_scale_percent: DEFAULT_GLASS_RENDER_SCALE,
                 style: GlassStyle::Liquid,
                 blur_radius: 0.25,
                 transparency: 0.12,
@@ -490,7 +522,7 @@ impl AppBackgroundMode {
         match self {
             Self::Solid => "Solid Obsidian",
             Self::ArtworkGlass => "Artwork Backdrop",
-            Self::CustomImage => "Custom Image",
+            Self::CustomImage => "Custom",
         }
     }
 }
@@ -501,14 +533,72 @@ pub struct AppBackgroundConfig {
     pub mode: AppBackgroundMode,
     pub blur: f32,
     pub dim: f32,
+    pub opacity: f32,
+    pub vibrance: f32,
+    pub vignette: f32,
+    pub playback: BackgroundPlayback,
+    pub video_quality: BackgroundVideoQuality,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackgroundPlayback {
+    #[default]
+    Loop,
+    Reverse,
+    PingPong,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackgroundVideoQuality {
+    Original,
+    #[default]
+    Balanced,
+    Performance,
+}
+
+impl BackgroundVideoQuality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Balanced => "1366 × 768 / 60 FPS",
+            Self::Performance => "960 × 540 / 30 FPS",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundParam {
+    Opacity,
+    Dim,
+    Blur,
+    Vibrance,
+    Vignette,
+}
+
+impl AppBackgroundConfig {
+    pub fn set(&mut self, param: BackgroundParam, value: f32) {
+        let field = match param {
+            BackgroundParam::Opacity => &mut self.opacity,
+            BackgroundParam::Dim => &mut self.dim,
+            BackgroundParam::Blur => &mut self.blur,
+            BackgroundParam::Vibrance => &mut self.vibrance,
+            BackgroundParam::Vignette => &mut self.vignette,
+        };
+        *field = value.clamp(0.0, 1.0);
+    }
 }
 
 impl Default for AppBackgroundConfig {
     fn default() -> Self {
         Self {
             mode: AppBackgroundMode::Solid,
-            blur: 0.35,
+            blur: 0.0,
             dim: 0.62,
+            opacity: 1.0,
+            vibrance: 0.0,
+            vignette: 0.0,
+            playback: BackgroundPlayback::Loop,
+            video_quality: BackgroundVideoQuality::Balanced,
         }
     }
 }
@@ -716,6 +806,8 @@ impl Default for LyricsConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
     Account,
+    Graphics,
+    Debug,
     #[default]
     LiquidGlass,
     Background,
@@ -724,18 +816,22 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Account,
         Self::LiquidGlass,
+        Self::Graphics,
         Self::Background,
         Self::PlayerLyrics,
         Self::Equalizer,
+        Self::Debug,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Account => "Account",
             Self::LiquidGlass => "Liquid Glass",
+            Self::Graphics => "Graphics",
+            Self::Debug => "Debug",
             Self::Background => "Background",
             Self::PlayerLyrics => "Player & Lyrics",
             Self::Equalizer => "Equalizer",
@@ -928,6 +1024,7 @@ pub(crate) enum Element {
         opacity: f32,
     },
     Wallpaper {
+        config: AppBackgroundConfig,
         bounds: Rect,
         radius: f32,
         opacity: f32,
@@ -1187,11 +1284,12 @@ impl Scene {
         });
     }
 
-    pub fn wallpaper(&mut self, bounds: Rect, radius: f32) {
+    pub fn wallpaper(&mut self, bounds: Rect, radius: f32, config: AppBackgroundConfig) {
         self.target_vec().push(Element::Wallpaper {
+            config,
             bounds,
             radius,
-            opacity: 1.0,
+            opacity: config.opacity,
         });
     }
 

@@ -194,6 +194,7 @@ impl LocalDecoder {
             .filter(|&c| c != AudioCodec::Unknown);
         let duration_ns_hint = source
             .duration_ms_hint
+            .filter(|&ms| ms > 0)
             .map(|ms| ms.saturating_mul(1_000_000));
         if is_mp4 {
             let seekable_flag = http.seekable_flag();
@@ -294,20 +295,21 @@ impl LocalDecoder {
             (PacketDecoder::Symphonia(sym), rate, channels)
         };
 
-        let duration_ns = params
-            .n_frames
-            .filter(|&n| n > 0)
-            .map(|frame_count| {
-                if let Some(tb) = time_base {
-                    let t = tb.calc_time(frame_count);
-                    t.seconds
-                        .saturating_mul(SECOND)
-                        .saturating_add((t.frac * SECOND as f64) as u64)
-                } else {
-                    nanos(frame_count, rate)
-                }
-            })
-            .or(duration_ns_hint);
+        let duration_ns = duration_ns_hint.or_else(|| {
+            params.n_frames
+                .filter(|&n| n > 0)
+                .map(|frame_count| {
+                    if let Some(tb) = time_base {
+                        let t = tb.calc_time(frame_count);
+                        t.seconds
+                            .saturating_mul(SECOND)
+                            .saturating_add((t.frac * SECOND as f64) as u64)
+                    } else {
+                        nanos(frame_count, rate)
+                    }
+                })
+                .filter(|&duration| duration > 0)
+        });
 
         let mut codec = AudioCodec::from_codec_type(params.codec);
         if codec == AudioCodec::Unknown

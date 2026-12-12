@@ -37,31 +37,53 @@ fn rgb_optical(uv: vec2<f32>, blur_mix: f32) -> vec3<f32> {
     return mix(sharp, soft, blur_mix);
 }
 
-fn tap_size() -> vec2<f32> {
-    return vec2<f32>(u.lighting.x) / vec2<f32>(textureDimensions(scene));
+fn gaussian_axis(uv: vec2<f32>, axis: vec2<f32>) -> vec4<f32> {
+    let sigma = max(u.lighting.y, 0.1);
+    let radius = i32(ceil(sigma * 3.0));
+    let step_uv = axis / vec2<f32>(textureDimensions(scene));
+    let k = -0.5 / (sigma * sigma);
+    var result = textureSampleLevel(scene, bilinear, uv, 0.0);
+    var total = 1.0;
+    for (var i = 1; i <= radius; i += 2) {
+        let x = f32(i);
+        let a = exp(k * x * x);
+        let b = exp(k * (x + 1.0) * (x + 1.0));
+        let weight = a + b;
+        let delta = step_uv * (x + b / max(weight, 1e-20));
+        result += weight * (textureSampleLevel(scene, bilinear, uv - delta, 0.0)
+            + textureSampleLevel(scene, bilinear, uv + delta, 0.0));
+        total += 2.0 * weight;
+    }
+    return result / total;
+}
+
+@fragment
+fn wall_horizontal(v: VertexOut) -> @location(0) vec4<f32> {
+    return gaussian_axis(v.uv, vec2<f32>(1.0, 0.0));
+}
+
+@fragment
+fn wall_vertical(v: VertexOut) -> @location(0) vec4<f32> {
+    return gaussian_axis(v.uv, vec2<f32>(0.0, 1.0));
+}
+
+fn smooth_level(p: vec2<f32>, radius: f32) -> vec4<f32> {
+    let h = vec2<f32>(radius) / vec2<f32>(textureDimensions(scene));
+    let x = vec2<f32>(h.x, 0.0);
+    let y = vec2<f32>(0.0, h.y);
+    let axial = rgb(p + x) + rgb(p - x) + rgb(p + y) + rgb(p - y);
+    let corners = rgb(p + x + y) + rgb(p - x - y) + rgb(p + x - y) + rgb(p - x + y);
+    return vec4<f32>((4.0 * rgb(p) + 2.0 * axial + corners) / 16.0, 1.0);
 }
 
 @fragment
 fn down(v: VertexOut) -> @location(0) vec4<f32> {
-    let h = tap_size();
-    let p = v.uv;
-    let c = 4.0 * rgb(p)
-        + rgb(p + h) + rgb(p - h)
-        + rgb(p + h * vec2<f32>(1.0, -1.0))
-        + rgb(p + h * vec2<f32>(-1.0, 1.0));
-    return vec4<f32>(c * 0.125, 1.0);
+    return smooth_level(v.uv, u.lighting.x);
 }
 
 @fragment
 fn up(v: VertexOut) -> @location(0) vec4<f32> {
-    let h = tap_size();
-    let p = v.uv;
-    let x = vec2<f32>(2.0 * h.x, 0.0);
-    let y = vec2<f32>(0.0, 2.0 * h.y);
-    let m = h * vec2<f32>(1.0, -1.0);
-    let c = rgb(p + x) + rgb(p - x) + rgb(p + y) + rgb(p - y)
-        + 2.0 * (rgb(p + h) + rgb(p - h) + rgb(p + m) + rgb(p - m));
-    return vec4<f32>(c / 12.0, 1.0);
+    return smooth_level(v.uv, u.lighting.x * 0.7);
 }
 
 fn sdf(p: vec2<f32>) -> f32 {
@@ -72,26 +94,28 @@ fn sdf(p: vec2<f32>) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
 
-@fragment
-fn glass(v: VertexOut) -> @location(0) vec4<f32> {
-    let p = v.position.xy - u.rect.xy;
-    let d = sdf(p);
-    let aa = max(fwidth(d), 0.75);
-    let coverage = 1.0 - smoothstep(-aa, aa, d);
-    if (coverage <= 0.001) {
-        discard;
-    }
+fn lens_normal(p: vec2<f32>) -> vec2<f32> {
     let dx = sdf(p + vec2<f32>(1.0, 0.0)) - sdf(p - vec2<f32>(1.0, 0.0));
     let dy = sdf(p + vec2<f32>(0.0, 1.0)) - sdf(p - vec2<f32>(0.0, 1.0));
     let grad = vec2<f32>(dx, dy);
     let normal = grad * inverseSqrt(max(dot(grad, grad), 1e-6));
 
-    let bevel = max(u.optics.x, 4.0);
+    return normal;
+}
+
+fn bevel_width() -> f32 {
+    let half_short_side = min(u.rect.z, u.rect.w);
+    return clamp(u.optics.x, 0.5, max(0.5, half_short_side * 0.85));
+}
+
+fn lens_color(position: vec2<f32>, p: vec2<f32>, d: f32) -> vec3<f32> {
+    let normal = lens_normal(p);
+    let bevel = bevel_width();
     let t = clamp(-d / bevel, 0.0, 1.0);
-    let slope = sqrt(max(0.0, 1.0 - t * t));
+    let slope = 1.0 - smoothstep(0.0, 1.0, t);
     let edge = 1.0 - t;
 
-    let center = (v.position.xy - u.source.xy) / u.source.zw;
+    let center = (position - u.source.xy) / u.source.zw;
     let p_norm = p / max(u.rect.zw, vec2<f32>(1.0));
     let refract_edge = -normal * u.optics.y * slope * (0.35 + 0.65 * edge) / u.source.zw;
     let refract_mag = -p_norm * (u.optics.y * 0.12 * u.extra.w) / u.source.zw;
@@ -103,7 +127,44 @@ fn glass(v: VertexOut) -> @location(0) vec4<f32> {
     let cr = rgb_optical(center + shift * (1.0 + spread), blur_mix).r;
     let cg = rgb_optical(center + shift, blur_mix).g;
     let cb = rgb_optical(center + shift * (1.0 - spread), blur_mix).b;
-    let c = vec3<f32>(cr, cg, cb);
+    return vec3<f32>(cr, cg, cb);
+
+}
+
+@fragment
+fn glass(v: VertexOut) -> @location(0) vec4<f32> {
+    let position = v.uv * u.source.zw + u.source.xy;
+    let p = position - u.rect.xy;
+    let pixel = vec2<f32>(abs(dpdx(position.x)), abs(dpdy(position.y)));
+    let d = sdf(p);
+    let aa = max(fwidth(d), 0.75);
+    let coverage = 1.0 - smoothstep(-aa, aa, d);
+    if (coverage <= 0.001) {
+        discard;
+    }
+    let normal = lens_normal(p);
+    let bevel = bevel_width();
+    let t = clamp(-d / bevel, 0.0, 1.0);
+    let slope = 1.0 - smoothstep(0.0, 1.0, t);
+    let samples = select(1u, u32(u.lighting.x), d > -bevel - 1.0);
+    var c = vec3<f32>(0.0);
+    if (samples <= 1u) {
+        c = lens_color(position, p, d);
+    } else {
+        var weight = 0.0;
+        for (var i = 0u; i < samples; i++) {
+            var row = (i * select(3u, 5u, samples == 16u) + samples / 2u) % samples;
+            if (samples == 4u) {
+                row = array<u32, 4>(1u, 3u, 0u, 2u)[i];
+            }
+            let offset = ((vec2<f32>(f32(i), f32(row)) + 0.5) / f32(samples) - 0.5) * pixel;
+            let sub_d = sdf(p + offset);
+            let w = 1.0 - smoothstep(-0.5, 0.5, sub_d);
+            c += w * lens_color(position + offset, p + offset, sub_d);
+            weight += w;
+        }
+        c /= max(weight, 1e-5);
+    }
 
     let n3 = normalize(vec3<f32>(normal * slope, sqrt(max(1.0 - slope * slope, 0.05))));
     let fresnel = pow(1.0 - n3.z, 3.4);

@@ -1,7 +1,8 @@
-use opus_decoder::OpusDecoder;
+use opus1::{Channels, OpusDecoder, SampleRate};
 use symphonia::core::codecs::CodecParameters;
 
 const OPUS_SAMPLE_RATE: u32 = 48_000;
+const MAX_FRAME_SIZE: usize = 5760;
 
 pub struct OpusTrackDecoder {
     decoder: OpusDecoder,
@@ -42,9 +43,14 @@ impl OpusTrackDecoder {
             }
         }
 
-        let decoder = OpusDecoder::new(OPUS_SAMPLE_RATE, channels)
+        let layout = if channels == 1 {
+            Channels::Mono
+        } else {
+            Channels::Stereo
+        };
+        let decoder = OpusDecoder::new(SampleRate::Hz48000, layout)
             .map_err(|err| format!("Opus init failed: {err}"))?;
-        let scratch = vec![0.0_f32; OpusDecoder::MAX_FRAME_SIZE_48K * channels];
+        let scratch = vec![0.0_f32; MAX_FRAME_SIZE * channels];
 
         Ok(Self {
             decoder,
@@ -53,7 +59,7 @@ impl OpusTrackDecoder {
             skip_remaining: pre_skip,
             output_gain,
             scratch,
-            frames: Vec::with_capacity(OpusDecoder::MAX_FRAME_SIZE_48K),
+            frames: Vec::with_capacity(MAX_FRAME_SIZE),
             next_frame: 0,
         })
     }
@@ -67,7 +73,7 @@ impl OpusTrackDecoder {
     }
 
     pub fn reset(&mut self, apply_pre_skip: bool) {
-        self.decoder.reset();
+        self.decoder.reset_state();
         self.frames.clear();
         self.next_frame = 0;
         self.skip_remaining = if apply_pre_skip { self.pre_skip } else { 0 };
@@ -89,7 +95,7 @@ impl OpusTrackDecoder {
         }
         let samples_per_channel = self
             .decoder
-            .decode_float(data, &mut self.scratch, false)
+            .decode(data, MAX_FRAME_SIZE, &mut self.scratch)
             .map_err(|err| format!("Opus decode error: {err}"))?;
         self.frames.clear();
         self.next_frame = 0;

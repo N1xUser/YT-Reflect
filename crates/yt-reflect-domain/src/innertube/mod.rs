@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -283,6 +284,25 @@ enum ProbeResult {
     ProgressiveReadable,
     Refused,
     Unavailable,
+}
+
+#[derive(Default)]
+struct StreamSearch {
+    next: AtomicUsize,
+    ready: AtomicBool,
+}
+
+fn live_audio_url(playlist: &str, quality: u8) -> Option<&str> {
+    let preferred = if quality == 3 { "233" } else { "234" };
+    playlist.lines()
+        .filter(|line| line.starts_with("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO"))
+        .filter_map(|line| {
+            let url = line.split_once(r#"URI=""#)?.1.split_once('"')?.0;
+            let group = line.split_once(r#"GROUP-ID=""#)?.1.split_once('"')?.0;
+            url.starts_with("https://").then_some((group == preferred, url))
+        })
+        .max_by_key(|(preferred, _)| *preferred)
+        .map(|(_, url)| url)
 }
 
 impl InnertubeClient {
@@ -1249,12 +1269,69 @@ impl InnertubeClient {
             return Err(InnertubeError::InvalidInput(String::from("empty video_id")));
         }
 
+        let search = Arc::new(StreamSearch::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut fallback = None;
+        let mut error = None;
+        let mut started = false;
+        for worker in 0..2 {
+            let client = self.clone();
+            let id = vid.to_owned();
+            let sender = tx.clone();
+            let worker_search = Arc::clone(&search);
+            let task = std::thread::Builder::new()
+                .name(format!("stream-source-{worker}"))
+                .spawn(move || {
+                    let result = client.try_player_clients(
+                        &id, quality_mode, client_offset, &worker_search,
+                    );
+                    let _ = sender.send(result);
+                });
+            if task.is_err() {
+                continue;
+            }
+            started = true;
+            if worker == 0 {
+                match rx.recv_timeout(Duration::from_millis(400)) {
+                    Ok(result) => return result,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        drop(tx);
+        if !started {
+            return self.try_player_clients(vid, quality_mode, client_offset, &search);
+        }
+        for result in rx {
+            match result {
+                Ok(stream) if stream.is_range_readable || stream.mime_type == "application/vnd.apple.mpegurl" => return Ok(stream),
+                Ok(stream) => fallback = Some(stream),
+                Err(err) => error = Some(err),
+            }
+        }
+        fallback.ok_or_else(|| error.unwrap_or_else(|| {
+            InnertubeError::NoAudioStream(format!("no playable audio stream for {vid}"))
+        }))
+    }
+
+    fn try_player_clients(
+        &self,
+        vid: &str,
+        quality_mode: u8,
+        client_offset: usize,
+        search: &StreamSearch,
+    ) -> Result<ResolvedAudioStream, InnertubeError> {
         let mut progressive_fallback: Option<ResolvedAudioStream> = None;
         let mut last_error: Option<String> = None;
 
         let total = PLAYER_CLIENTS.len();
         let start = client_offset % total;
-        for step in 0..total {
+        while !search.ready.load(Ordering::Relaxed) {
+            let step = search.next.fetch_add(1, Ordering::Relaxed);
+            if step >= total {
+                break;
+            }
             let client = &PLAYER_CLIENTS[(start + step) % total];
             let body = json!({
                 "context": self.build_context(client, Some(vid)),
@@ -1271,6 +1348,38 @@ impl InnertubeClient {
                 }
             };
 
+            if response.pointer("/videoDetails/isLive").and_then(Value::as_bool) == Some(true) {
+                let Some(manifest) = response.pointer("/streamingData/hlsManifestUrl")
+                    .and_then(Value::as_str).filter(|url| url.starts_with("https://"))
+                else {
+                    continue;
+                };
+                let Ok(mut playlist) = self.probe_http.get(manifest)
+                    .header("User-Agent", client.user_agent)
+                    .send()
+                    .and_then(|r| r.error_for_status())
+                else {
+                    continue;
+                };
+                let mut body = String::new();
+                if playlist.by_ref().take(512 * 1024).read_to_string(&mut body).is_err() {
+                    continue;
+                }
+                let Some(url) = live_audio_url(&body, quality_mode) else {
+                    continue;
+                };
+                search.ready.store(true, Ordering::Relaxed);
+                return Ok(ResolvedAudioStream {
+                    video_id: vid.to_owned(),
+                    url: url.to_owned(),
+                    mime_type: "application/vnd.apple.mpegurl".into(),
+                    codec: crate::catalog::AudioCodec::Aac,
+                    user_agent: client.user_agent.to_owned(),
+                    client_name: client.client_name.to_owned(),
+                    ..Default::default()
+                });
+            }
+
             let (mut candidates, _) = match parser::parse_player_audio_candidates(&response) {
                 Ok(res) => res,
                 Err(reason) => {
@@ -1286,6 +1395,9 @@ impl InnertubeClient {
             }
 
             for candidate in candidates {
+                if search.ready.load(Ordering::Relaxed) {
+                    break;
+                }
                 let is_web_client = matches!(
                     client.client_name,
                     "WEB_REMIX" | "WEB" | "TVHTML5_SIMPLY_EMBEDDED_PLAYER" | "VISIONOS"
@@ -1299,10 +1411,16 @@ impl InnertubeClient {
                     headers.push((String::from("Referer"), REFERER_YOUTUBE_MUSIC.to_owned()));
                 }
 
-                let probe =
-                    self.probe_audio_stream(&candidate.url, &headers, candidate.content_length);
+                let mut initial_bytes = Vec::new();
+                let probe = self.probe_audio_stream(
+                    &candidate.url,
+                    &headers,
+                    candidate.content_length,
+                    &mut initial_bytes,
+                );
 
                 let resolved = ResolvedAudioStream {
+                    initial_bytes,
                     video_id: vid.to_owned(),
                     url: candidate.url,
                     mime_type: candidate.mime_type,
@@ -1320,7 +1438,10 @@ impl InnertubeClient {
                 };
 
                 match probe {
-                    ProbeResult::RangeReadable => return Ok(resolved),
+                    ProbeResult::RangeReadable => {
+                        search.ready.store(true, Ordering::Relaxed);
+                        return Ok(resolved);
+                    }
                     ProbeResult::ProgressiveReadable => {
                         if progressive_fallback.is_none() {
                             progressive_fallback = Some(resolved);
@@ -1422,51 +1543,13 @@ impl InnertubeClient {
         url: &str,
         headers: &[(String, String)],
         content_length: Option<u64>,
+        initial_bytes: &mut Vec<u8>,
     ) -> ProbeResult {
-        let first_end = content_length
+        let start = 0;
+        let end = content_length
             .filter(|&len| len > 0)
-            .map(|len| (len - 1).min(16_383))
-            .unwrap_or(16_383);
-        let probe_offset = match content_length.filter(|&len| len > 65_536) {
-            Some(len) => (len / 2)
-                .min(1_572_864)
-                .max(524_288.min(len.saturating_sub(16_384))),
-            None => 524_288,
-        };
-        let second_end = content_length
-            .filter(|&len| len > probe_offset)
-            .map(|len| (len - 1).min(probe_offset + 16_383))
-            .unwrap_or(probe_offset + 16_383);
-
-        if second_end <= probe_offset {
-            return self.probe_range(url, headers, 0, first_end);
-        }
-
-        let (first, second) = std::thread::scope(|scope| {
-            let h1 = scope.spawn(|| self.probe_range(url, headers, 0, first_end));
-            let h2 = scope.spawn(|| self.probe_range(url, headers, probe_offset, second_end));
-            (
-                h1.join().unwrap_or(ProbeResult::Unavailable),
-                h2.join().unwrap_or(ProbeResult::Unavailable),
-            )
-        });
-
-        if first != ProbeResult::RangeReadable {
-            return first;
-        }
-        if second == ProbeResult::Refused || second == ProbeResult::Unavailable {
-            return second;
-        }
-        ProbeResult::RangeReadable
-    }
-
-    fn probe_range(
-        &self,
-        url: &str,
-        headers: &[(String, String)],
-        start: u64,
-        end: u64,
-    ) -> ProbeResult {
+            .unwrap_or(u64::MAX)
+            .min(crate::catalog::STREAM_PREFIX_BYTES) - 1;
         let use_query_range = url.contains("googlevideo.com/videoplayback")
             && !url.contains("&range=")
             && !url.contains("?range=");
@@ -1517,22 +1600,16 @@ impl InnertubeClient {
             return ProbeResult::Refused;
         }
 
-        let mut buf = [0_u8; 4096];
-        let mut read_total = 0_usize;
-        let mut reader = resp.take(4096);
-        while read_total < 512 {
-            match reader.read(&mut buf[read_total..]) {
-                Ok(0) => break,
-                Ok(n) => read_total += n,
-                Err(_) => return ProbeResult::Unavailable,
-            }
-        }
-        if read_total == 0 {
-            return ProbeResult::Unavailable;
-        }
-
         if status == 206 || use_query_range {
+            if resp.take(end + 2).read_to_end(initial_bytes).is_err() || initial_bytes.is_empty() {
+                return ProbeResult::Unavailable;
+            }
+            if initial_bytes.len() as u64 != end + 1 {
+                initial_bytes.clear();
+            }
             ProbeResult::RangeReadable
+        } else if resp.take(1).read(&mut [0]).unwrap_or(0) == 0 {
+            ProbeResult::Unavailable
         } else {
             ProbeResult::ProgressiveReadable
         }

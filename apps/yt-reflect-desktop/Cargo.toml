@@ -12,6 +12,7 @@ path = "src/main.rs"
 memory-profile = ["yt-reflect-ui/memory-profile"]
 
 [dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 base64 = "0.22"
 yt-reflect-audio.workspace = true
 yt-reflect-domain.workspace = true

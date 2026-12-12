@@ -310,8 +310,12 @@ impl AudioCodec {
     }
 }
 
+pub const STREAM_PREFIX_BYTES: u64 = 32 * 1024;
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ResolvedAudioStream {
+    #[serde(skip)]
+    pub initial_bytes: Vec<u8>,
     pub video_id: String,
     pub url: String,
     pub mime_type: String,

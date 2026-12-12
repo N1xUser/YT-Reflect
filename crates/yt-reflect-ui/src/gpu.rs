@@ -240,10 +240,14 @@ pub struct Renderer {
     base_rectangle_pipeline: RenderPipeline,
     surface_pipeline: RenderPipeline,
     rectangle_pipeline: RenderPipeline,
+    wallpaper_passes: [RenderPipeline; 2],
+    wallpaper_filter: Option<WallpaperFilter>,
     blur_down: RenderPipeline,
     blur_up: RenderPipeline,
     edge_blur_pipeline: RenderPipeline,
     glass_pipeline: RenderPipeline,
+    glass_composite: RenderPipeline,
+    glass_scale: u32,
     screen_uniform: Buffer,
     optics_uniform: Buffer,
     optics_stride: u32,
@@ -270,6 +274,9 @@ pub struct Renderer {
 
 struct Targets {
     scene: TextureView,
+    glass_color: TextureView,
+    glass_present_group: BindGroup,
+    glass_size: [u32; 2],
     blur: [TextureView; BLUR_STAGES],
     blur_groups: [BindGroup; BLUR_STAGES],
     glass_group: BindGroup,
@@ -425,6 +432,17 @@ impl Renderer {
             Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             &quad_layout,
         );
+        let wallpaper_passes = ["wall_horizontal", "wall_vertical"].map(|entry| {
+            pipeline(
+                &device,
+                &glass_layout,
+                &glass_shader,
+                ("vertex", entry),
+                TextureFormat::Rgba8UnormSrgb,
+                None,
+                &[],
+            )
+        });
         let blur_down = pipeline(
             &device,
             &glass_layout,
@@ -457,11 +475,20 @@ impl Renderer {
             &glass_layout,
             &glass_shader,
             ("vertex", "glass"),
-            config.format,
+            SCENE,
             Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             &[],
         );
 
+        let glass_composite = pipeline(
+            &device,
+            &scene_layout,
+            &scene_shader,
+            ("fullscreen", "present_scene"),
+            config.format,
+            Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            &[],
+        );
         let screen_uniform = buffer(&device, "Viewport", 16, BufferUsages::UNIFORM);
         let alignment = device.limits().min_uniform_buffer_offset_alignment.max(1);
         let optics_stride = (size_of::<Optics>() as u32).div_ceil(alignment) * alignment;
@@ -549,7 +576,12 @@ impl Renderer {
             screen: &screen_uniform,
             optics: &optics_uniform,
         };
-        let targets = Targets::new(&assets, config.width, config.height);
+        let targets = Targets::new(
+            &assets,
+            config.width,
+            config.height,
+            crate::DEFAULT_GLASS_RENDER_SCALE,
+        );
         let staging = StagingBelt::new(device.clone(), 128 * 1024);
         Ok(Self {
             window,
@@ -562,10 +594,14 @@ impl Renderer {
             base_rectangle_pipeline,
             surface_pipeline,
             rectangle_pipeline,
+            wallpaper_passes,
+            wallpaper_filter: None,
             blur_down,
             blur_up,
             edge_blur_pipeline,
             glass_pipeline,
+            glass_composite,
+            glass_scale: crate::DEFAULT_GLASS_RENDER_SCALE,
             screen_uniform,
             optics_uniform,
             optics_stride,
@@ -598,7 +634,10 @@ impl Renderer {
             glass_layout: &self.glass_layout,
             glyphs: &self.glyphs,
             artwork: &self.artwork,
-            wallpaper: &self.wallpaper,
+            wallpaper: self
+                .wallpaper_filter
+                .as_ref()
+                .map_or(&self.wallpaper, |filter| &filter.output),
             thumbs: &self.thumbs.texture,
             empty: &self.empty,
             logo: &self.logo,
@@ -620,14 +659,17 @@ impl Renderer {
     pub fn set_background_image(&mut self, art: Option<&ArtworkPixels>) {
         if let Some(art) = art {
             let dim = art.rgba.dimensions();
-            self.wallpaper = texture(
-                &self.device,
-                "App wallpaper",
-                dim.0,
-                dim.1,
-                TextureFormat::Rgba8UnormSrgb,
-                TextureUsages::COPY_DST,
-            );
+            let reuse = self.has_wallpaper && self.wallpaper_dimensions == [dim.0, dim.1];
+            if !reuse {
+                self.wallpaper = texture(
+                    &self.device,
+                    "App wallpaper",
+                    dim.0,
+                    dim.1,
+                    TextureFormat::Rgba8UnormSrgb,
+                    TextureUsages::COPY_DST,
+                );
+            }
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.wallpaper,
@@ -643,6 +685,12 @@ impl Renderer {
                 },
                 extent(dim.0, dim.1),
             );
+            if reuse {
+                if let Some(filter) = &mut self.wallpaper_filter {
+                    filter.dirty = true;
+                }
+                return;
+            }
             self.wallpaper_dimensions = [dim.0, dim.1];
         } else {
             self.wallpaper = texture(
@@ -655,6 +703,7 @@ impl Renderer {
             );
             self.wallpaper_dimensions = [1, 1];
         }
+        self.wallpaper_filter = None;
         self.has_wallpaper = art.is_some();
         self.rebind_scene();
     }
@@ -663,7 +712,9 @@ impl Renderer {
         let assets = self.assets();
         let scene_group = assets.scene_group(&assets.empty.create_view(&Default::default()));
         let present_group = assets.scene_group(&self.targets.scene);
+        let glass_present_group = assets.scene_group(&self.targets.glass_color);
         self.targets.scene_group = scene_group;
+        self.targets.glass_present_group = glass_present_group;
         self.targets.present_group = present_group;
     }
 
@@ -743,7 +794,12 @@ impl Renderer {
 
     fn reset_surface(&mut self) {
         self.surface.configure(&self.device, &self.config);
-        self.targets = Targets::new(&self.assets(), self.config.width, self.config.height);
+        self.targets = Targets::new(
+            &self.assets(),
+            self.config.width,
+            self.config.height,
+            self.glass_scale,
+        );
         self.configured = true;
     }
 
@@ -785,9 +841,28 @@ impl Renderer {
             bytemuck::bytes_of(&screen),
         );
         let cfg = scene.glass_config;
-        let tap = (0.45 + cfg.blur_radius * 0.95).clamp(0.35, 3.4);
+        let internal_scale = cfg.render_scale_percent.clamp(50, 100);
+        if self.glass_scale != internal_scale {
+            self.glass_scale = internal_scale;
+            self.targets = Targets::new(&self.assets(), width, height, internal_scale);
+        }
+        let sigma = scene
+            .base_elements
+            .iter()
+            .chain(&scene.elements)
+            .find_map(|element| match element {
+                Element::Wallpaper { config, .. } => Some(config.blur.clamp(0.0, 1.0) * 8.0),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        let filter_active = self.has_wallpaper && sigma > 0.01;
+        if filter_active != self.wallpaper_filter.is_some() {
+            self.wallpaper_filter = filter_active.then(|| WallpaperFilter::new(&self.assets()));
+            self.rebind_scene();
+        }
+        let tap = (0.65 + cfg.blur_radius * 0.42).clamp(0.65, 1.5);
         let blur_optics = Optics {
-            lighting: [tap, 0.0, 0.0, 0.0],
+            lighting: [tap, sigma, 0.0, 0.0],
             ..Optics::zeroed()
         };
         let stride = self.optics_stride as usize;
@@ -833,6 +908,22 @@ impl Renderer {
             &self.optics_uniform,
             &self.optics_upload[..optics_end],
         );
+
+        if let Some(filter) = &mut self.wallpaper_filter
+            && (filter.dirty || filter.sigma != sigma)
+        {
+            for i in 0..2 {
+                full_pass(
+                    &mut render,
+                    &filter.views[i],
+                    &self.wallpaper_passes[i],
+                    &filter.groups[i],
+                    &[0],
+                );
+            }
+            filter.sigma = sigma;
+            filter.dirty = false;
+        }
 
         self.quads.clear();
         let glyph_height = self.glyphs.height();
@@ -902,6 +993,30 @@ impl Renderer {
                 );
             }
         }
+        if !scene.glass.is_empty() {
+            let [glass_w, glass_h] = self.targets.glass_size;
+            let mut pass = pass_with_clear(
+                &mut render,
+                &self.targets.glass_color,
+                wgpu::Color::TRANSPARENT,
+            );
+            pass.set_pipeline(&self.glass_pipeline);
+            for (i, clip) in clips.into_iter().enumerate() {
+                if let Some([x, y, w, h]) = clip {
+                    let left = x * glass_w / width;
+                    let top = y * glass_h / height;
+                    let right = ((x + w) * glass_w).div_ceil(width);
+                    let bottom = ((y + h) * glass_h).div_ceil(height);
+                    pass.set_scissor_rect(left, top, right - left, bottom - top);
+                    pass.set_bind_group(
+                        0,
+                        &self.targets.glass_group,
+                        &[self.optics_stride * (i as u32 + 1)],
+                    );
+                    pass.draw(0..3, 0..1);
+                }
+            }
+        }
         let surface_view = surface.texture.create_view(&Default::default());
         {
             let mut pass = pass_with_clear(&mut render, &surface_view, bg);
@@ -930,19 +1045,9 @@ impl Renderer {
                 pass.draw(0..6, base_end..shadow_end);
             }
             if !scene.glass.is_empty() {
-                pass.set_pipeline(&self.glass_pipeline);
-                for (i, clip) in clips.into_iter().enumerate() {
-                    if let Some([x, y, w, h]) = clip {
-                        pass.set_scissor_rect(x, y, w, h);
-                        pass.set_bind_group(
-                            0,
-                            &self.targets.glass_group,
-                            &[self.optics_stride * (i as u32 + 1)],
-                        );
-                        pass.draw(0..3, 0..1);
-                    }
-                }
-                pass.set_scissor_rect(0, 0, width, height);
+                pass.set_pipeline(&self.glass_composite);
+                pass.set_bind_group(0, &self.targets.glass_present_group, &[]);
+                pass.draw(0..3, 0..1);
             }
             if overlay_end > shadow_end {
                 pass.set_pipeline(&self.rectangle_pipeline);
@@ -1052,6 +1157,7 @@ impl Renderer {
                     }
                 }
                 Element::Wallpaper {
+                    config,
                     bounds,
                     radius,
                     opacity,
@@ -1067,7 +1173,7 @@ impl Renderer {
                         };
                         self.quads.push(Quad {
                             bounds: bounds.physical(scale),
-                            color: [1.0, 1.0, 1.0, *opacity],
+                            color: [config.vibrance, config.vignette, config.blur, *opacity],
                             uv,
                             style: [radius * scale, 9.0, 0.0, 0.0],
                             uv_clip: FULL_UV_CLIP,
@@ -1293,7 +1399,7 @@ fn glass_params(
         tint: [glass.tint[0], glass.tint[1], glass.tint[2], tint_alpha],
         radii: [r; 4],
         lighting: [
-            0.45 + blur_r * 0.95,
+            cfg.antialiasing.samples() as f32,
             (glass.rim * cfg.specular * 3.0).clamp(0.0, 1.4),
             -0.55,
             -0.83,
@@ -1375,23 +1481,67 @@ impl TargetAssets<'_> {
     }
 }
 
+struct WallpaperFilter {
+    output: Texture,
+    views: [TextureView; 2],
+    groups: [BindGroup; 2],
+    dirty: bool,
+    sigma: f32,
+}
+
+impl WallpaperFilter {
+    fn new(assets: &TargetAssets<'_>) -> Self {
+        let make = |name| {
+            texture(
+                assets.device,
+                name,
+                assets.wallpaper.width(),
+                assets.wallpaper.height(),
+                TextureFormat::Rgba8UnormSrgb,
+                TextureUsages::RENDER_ATTACHMENT,
+            )
+        };
+        let temp = make("Horizontal wallpaper blur");
+        let output = make("Filtered wallpaper");
+        let views = [
+            temp.create_view(&Default::default()),
+            output.create_view(&Default::default()),
+        ];
+        let empty = assets.empty.create_view(&Default::default());
+        let groups = [
+            assets.glass_group(&assets.wallpaper.create_view(&Default::default()), &empty),
+            assets.glass_group(&views[0], &empty),
+        ];
+        Self {
+            output,
+            views,
+            groups,
+            dirty: true,
+            sigma: 0.0,
+        }
+    }
+}
+
 impl Targets {
-    fn new(assets: &TargetAssets<'_>, w: u32, h: u32) -> Self {
-        let view = |label, fraction| {
+    fn new(assets: &TargetAssets<'_>, w: u32, h: u32, scale: u32) -> Self {
+        let glass_w = (w * scale).div_ceil(100);
+        let glass_h = (h * scale).div_ceil(100);
+        let view = |label, width: u32, height: u32, fraction| {
             texture(
                 assets.device,
                 label,
-                w.div_ceil(fraction).max(1),
-                h.div_ceil(fraction).max(1),
+                width.div_ceil(fraction).max(1),
+                height.div_ceil(fraction).max(1),
                 SCENE,
                 TextureUsages::RENDER_ATTACHMENT,
             )
             .create_view(&Default::default())
         };
-        let scene = view("Backdrop scene", 1);
-        let half = view("Kawase half", 2);
-        let quarter = view("Kawase quarter", 4);
-        let eighth = view("Kawase eighth", 8);
+        let scene = view("Backdrop scene", w, h, 1);
+        let glass_color = view("Liquid Glass", glass_w, glass_h, 1);
+        let half = view("Kawase half", glass_w, glass_h, 2);
+        let quarter = view("Kawase quarter", glass_w, glass_h, 4);
+        let eighth = view("Kawase eighth", glass_w, glass_h, 8);
         let blur = [half.clone(), quarter.clone(), eighth, quarter, half];
         let empty_view = assets.empty.create_view(&Default::default());
         let blur_groups = [
@@ -1404,8 +1554,12 @@ impl Targets {
         let glass_group = assets.glass_group(&blur[4], &scene);
         let scene_group = assets.scene_group(&empty_view);
         let present_group = assets.scene_group(&scene);
+        let glass_present_group = assets.scene_group(&glass_color);
         Self {
             scene,
+            glass_color,
+            glass_present_group,
+            glass_size: [glass_w, glass_h],
             blur,
             blur_groups,
             glass_group,

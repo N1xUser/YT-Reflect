@@ -27,6 +27,18 @@ Instead of wrapping a web page in a heavy browser, Youtube Reflect renders its e
 
 ---
 
+## Custom backgrounds
+
+Open **Settings > Background** and choose an image or video. The app saves a local copy beside your settings and keeps your opacity, dimming, blur, vibrance, and vignette preferences. Choose **Loop**, **Reverse**, or **Ping-pong** for silent video playback.
+
+Live radio and video import require FFmpeg on your PATH or `ffmpeg.exe` beside the Windows executable. Videos larger than 1366 × 768 prompt to compress to 1366 × 768 at 60 FPS or keep the original resolution and frame rate. A local copy of the source video is stored so you can switch between **Original**, **1366 × 768 / 60 FPS**, and **960 × 540 / 30 FPS** at any time while preserving aspect ratio and avoiding upscaling. Clearing or replacing a background removes its managed copies.
+
+## Graphics
+
+Choose **Settings > Graphics** to adjust anti-aliasing for Liquid Glass. The default is 4x. Select 8x or 16x for smoother refraction around curved edges, or Off for lower GPU usage. The wallpaper uses a two-pass Gaussian blur.
+
+Launching the app again on Windows restores the running window from the system tray.
+
 ## Interface Showcase
 
 ### Launch Animation

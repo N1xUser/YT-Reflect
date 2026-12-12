@@ -105,6 +105,7 @@ mod imp {
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn FindWindowW(class: *const u16, name: *const u16) -> Hwnd;
         fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
         fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
         fn CreateWindowExW(
@@ -177,6 +178,15 @@ mod imp {
         icon: Hicon,
         owns_icon: bool,
         taskbar_created: u32,
+    }
+
+    pub fn show_existing() -> bool {
+        let class = wide("YtReflectTrayWindowClass");
+        let name = wide("Youtube Reflect Tray");
+        unsafe {
+            let hwnd = FindWindowW(class.as_ptr(), name.as_ptr());
+            !hwnd.is_null() && PostMessageW(hwnd, WM_TRAY, 0, WM_LBUTTONUP as isize) != 0
+        }
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -396,6 +406,10 @@ mod imp {
 mod imp {
     use super::TrayAction;
 
+    pub fn show_existing() -> bool {
+        false
+    }
+
     pub struct SystemTray;
 
     impl SystemTray {
@@ -405,4 +419,4 @@ mod imp {
     }
 }
 
-pub use imp::SystemTray;
+pub use imp::{SystemTray, show_existing};

@@ -1757,7 +1757,8 @@ pub(crate) fn parse_player_audio_candidates(
         .pointer("/videoDetails/lengthSeconds")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok())
-        .map(|s| s * 1000);
+        .filter(|&seconds| seconds > 0)
+        .map(|seconds| seconds.saturating_mul(1000));
 
     let mut candidates = Vec::new();
     let streaming = match root.get("streamingData") {
@@ -1814,6 +1815,7 @@ pub(crate) fn parse_player_audio_candidates(
                     .and_then(|s| s.parse::<u64>().ok())
                     .or_else(|| v.as_u64())
             })
+            .filter(|&ms| ms > 0)
             .or(video_duration_ms);
         let content_length = format.get("contentLength").and_then(|v| {
             v.as_str()

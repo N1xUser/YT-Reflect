@@ -347,7 +347,6 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
     let mask = textureSampleLevel(glyphs, linear, glyph_uv, 0.0).r;
     let photo = textureSampleLevel(artwork, linear, v.uv, 0.0);
     let thumb = textureSampleLevel(thumbs, linear, v.uv, 0.0);
-    let wall = textureSampleLevel(wallpaper, linear, v.uv, 0.0);
     var rgb = v.color.rgb;
     var alpha = v.color.a * coverage;
     if (kind == 1u) {
@@ -356,17 +355,20 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
             let clip_min = v.uv_clip.xy * uv_scale;
             let clip_max = v.uv_clip.zw * uv_scale;
             let sigma = max(v.style.w, 0.5);
-            let step_px = max(sigma * 0.78, 0.75);
-            let step_uv = vec2<f32>(step_px) * inv_size;
+            let radius = i32(ceil(sigma * 2.5));
             let inv_two_sigma2 = 0.5 / (sigma * sigma);
             var acc = 0.0;
             var wsum = 0.0;
-            for (var iy: i32 = -2; iy <= 2; iy = iy + 1) {
-                let dy = f32(iy) * step_px;
-                for (var ix: i32 = -2; ix <= 2; ix = ix + 1) {
-                    let dx = f32(ix) * step_px;
-                    let w = exp(-(dx * dx + dy * dy) * inv_two_sigma2);
-                    let off = vec2<f32>(f32(ix), f32(iy)) * step_uv;
+            for (var iy = -radius; iy <= radius; iy += 2) {
+                let y = f32(iy);
+                let a = exp(-y * y * inv_two_sigma2);
+                let b = select(0.0, exp(-(y + 1.0) * (y + 1.0) * inv_two_sigma2), iy < radius);
+                for (var ix = -radius; ix <= radius; ix += 2) {
+                    let x = f32(ix);
+                    let c = exp(-x * x * inv_two_sigma2);
+                    let d = select(0.0, exp(-(x + 1.0) * (x + 1.0) * inv_two_sigma2), ix < radius);
+                    let off = vec2<f32>(x + d / (c + d), y + b / (a + b)) * inv_size;
+                    let w = (a + b) * (c + d);
                     acc += sample_glyph_bounded(glyph_uv + off, clip_min, clip_max, inv_size) * w;
                     wsum += w;
                 }
@@ -412,7 +414,13 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
         let end_fade = smoothstep(0.0, 2.0, v.local.x) * (1.0 - smoothstep(v.size.x - 2.0, v.size.x, v.local.x));
         alpha = v.color.a * wave_cov * end_fade;
     } else if (kind == 9u) {
-        rgb = wall.rgb;
+        let wall = textureSampleLevel(wallpaper, linear, v.uv, 0.0);
+        let luma = dot(wall.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let saturation = max(max(wall.r, wall.g), wall.b) - min(min(wall.r, wall.g), wall.b);
+        let boosted = wall.rgb + (wall.rgb - vec3<f32>(luma)) * v.color.r * (1.0 - saturation);
+        let pos = v.local / max(v.size, vec2<f32>(1.0)) * 2.0 - 1.0;
+        let edge = smoothstep(0.15, 1.85, dot(pos, pos));
+        rgb = saturate(boosted) * (1.0 - edge * v.color.g);
         alpha = wall.a * coverage * v.color.a;
     } else if (kind == 10u) {
         let icon = textureSampleLevel(logo, linear, v.uv, 0.0);
