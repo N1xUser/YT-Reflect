@@ -155,6 +155,11 @@ impl UiAnimState {
         }
     }
 
+    pub fn clear_hover(&mut self) {
+        self.hover_alpha.snap(0.0);
+        self.hover_seeded = false;
+    }
+
     pub fn trigger_route_bounce(&mut self) {
         self.route_pop.value = 0.0;
         self.route_pop.velocity = 4.2;

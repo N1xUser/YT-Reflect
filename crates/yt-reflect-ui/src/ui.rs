@@ -626,8 +626,6 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
         | UiAction::SetBackgroundMode(_)
         | UiAction::SetLyricsFont(_)
         | UiAction::SetSearchFilter(_)
-        | UiAction::SetDrawer(_)
-        | UiAction::SetNowPlayingMode(_)
         | UiAction::ToggleQualityMenu
         | UiAction::LoadMore
         | UiAction::ResetEqFlat
@@ -5852,17 +5850,18 @@ fn compose_now_playing(
         shadow: 0.26,
         is_side_panel: false,
     });
+    let drawer_showing = has_drawer && state.drawer != DrawerTab::None;
     footer_icon_button(
         scene,
         hits,
         queue_btn,
         Icon::Queue,
-        UiAction::SetDrawer(if state.drawer == DrawerTab::Queue {
+        UiAction::SetDrawer(if drawer_showing && state.drawer == DrawerTab::Queue {
             DrawerTab::None
         } else {
             DrawerTab::Queue
         }),
-        state.drawer == DrawerTab::Queue,
+        drawer_showing && state.drawer == DrawerTab::Queue,
         &state.hover,
         pal,
     );
@@ -5881,12 +5880,12 @@ fn compose_now_playing(
         hits,
         Rect::new(mid_bar.x + 59.0, mid_bar.y + 3.0, 50.0, 34.0),
         Icon::Equalizer,
-        UiAction::SetDrawer(if state.drawer == DrawerTab::Equalizer {
+        UiAction::SetDrawer(if drawer_showing && state.drawer == DrawerTab::Equalizer {
             DrawerTab::None
         } else {
             DrawerTab::Equalizer
         }),
-        state.drawer == DrawerTab::Equalizer,
+        drawer_showing && state.drawer == DrawerTab::Equalizer,
         &state.hover,
         pal,
     );
@@ -5905,12 +5904,12 @@ fn compose_now_playing(
         hits,
         lyrics_btn,
         Icon::Lyrics,
-        UiAction::SetDrawer(if state.drawer == DrawerTab::Lyrics {
+        UiAction::SetDrawer(if drawer_showing && state.drawer == DrawerTab::Lyrics {
             DrawerTab::None
         } else {
             DrawerTab::Lyrics
         }),
-        state.drawer == DrawerTab::Lyrics,
+        drawer_showing && state.drawer == DrawerTab::Lyrics,
         &state.hover,
         pal,
     );

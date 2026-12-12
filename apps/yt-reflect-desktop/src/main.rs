@@ -1807,6 +1807,7 @@ impl App {
                     self.now_playing_mode = mode;
                     self.quality_menu_open = false;
                     self.anim.trigger_mode_slide(dir);
+                    self.anim.clear_hover();
                     if mode == NowPlayingMode::Lyrics {
                         self.drawer_scroll_y = 0.0;
                         self.drawer_scroll_spring.snap(0.0);
@@ -1815,11 +1816,13 @@ impl App {
                 }
             }
             UiAction::SetDrawer(tab) => {
+                self.anim.clear_hover();
                 if self.drawer == tab || tab == DrawerTab::None {
                     self.drawer = DrawerTab::None;
                     self.anim.set_drawer_open(false);
                 } else {
-                    let was_closed = self.drawer == DrawerTab::None;
+                    let was_closed =
+                        self.drawer == DrawerTab::None || self.anim.drawer_open.target < 0.5;
                     self.drawer = tab;
                     self.drawer_visible = tab;
                     self.drawer_scroll_y = 0.0;
@@ -2294,11 +2297,12 @@ impl App {
                 }
             }
             UiAction::MoreMenu => {
-                self.drawer = if self.drawer == DrawerTab::Equalizer {
+                let target = if self.drawer == DrawerTab::Equalizer {
                     DrawerTab::None
                 } else {
                     DrawerTab::Equalizer
                 };
+                self.activate(UiAction::SetDrawer(target));
             }
             UiAction::SleepTimer => {
                 self.status = Some("Playback active".into());
@@ -2470,7 +2474,7 @@ impl App {
                 if self.context_menu.is_some() {
                     self.context_menu = None;
                 } else if self.drawer != DrawerTab::None {
-                    self.drawer = DrawerTab::None;
+                    self.activate(UiAction::SetDrawer(DrawerTab::None));
                 } else if !self.back_stack.is_empty() {
                     self.go_back();
                 }
