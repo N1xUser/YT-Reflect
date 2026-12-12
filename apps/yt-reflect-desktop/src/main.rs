@@ -24,20 +24,20 @@ use std::time::{Duration, Instant};
 
 use artwork::{ArtworkCache, ArtworkLoaded};
 use backend::{Backend, BackendEvent, BackendJob};
-use convx_audio::{Audio, Snapshot, StreamSource, TrackInfo};
-use convx_domain::catalog::{
+use yt_reflect_audio::{Audio, Snapshot, StreamSource, TrackInfo};
+use yt_reflect_domain::catalog::{
     AlbumPage, ArtistPage, AuthSession, CatalogItem, ExploreFeed, HomeFeed, MoodCategory,
     PlaylistPage, ResolvedAudioStream, SearchPage, Track,
 };
-use convx_domain::equalizer::EqualizerPreset;
-use convx_domain::lyrics::Lyrics;
-use convx_ui::ui::{
+use yt_reflect_domain::equalizer::EqualizerPreset;
+use yt_reflect_domain::lyrics::Lyrics;
+use yt_reflect_ui::ui::{
     DrawerTab, Hit, LibraryFilter, NavTab, NowPlayingMode, Route, SearchFilterTab, UiAccountState,
     UiAction, UiArtistDetail, UiBrowsePage, UiCard, UiCollectionDetail, UiContextMenu, UiEqState,
     UiItemKind, UiLyricLine, UiMoodCard, UiPlayback, UiPlaylistRef, UiShelf, UiTrack, UiViewState,
     compose_ui, hit_at, hover_target_at, same_target,
 };
-use convx_ui::{
+use yt_reflect_ui::{
     APP_NAME, AppBackgroundMode, ArtworkPixels, AudioQualityPref, Bootstrap, DrawResult,
     GlassConfig, GraphicsInstance, PlayerToggle, Rect, Renderer, Scene, SettingsTab, Spring,
     UiAnimState,
@@ -60,7 +60,7 @@ const AUDIO_TYPES: &[&str] = &[
 ];
 
 enum Event {
-    Audio(convx_audio::Event),
+    Audio(yt_reflect_audio::Event),
     System(souvlaki::MediaControlEvent),
     Tray(tray::TrayAction),
     Backend(Box<BackendEvent>),
@@ -461,7 +461,7 @@ impl App {
         let (local_media, rx) = mpsc::sync_channel::<LocalMediaJob>(4);
         let media_proxy = proxy.clone();
         std::thread::Builder::new()
-            .name("convx-media".into())
+            .name("yt-reflect-media".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
                     let job = rx.try_iter().last().unwrap_or(job);
@@ -1173,7 +1173,7 @@ impl App {
         self.picker_open = true;
         let proxy = self.proxy.clone();
         let result = std::thread::Builder::new()
-            .name("convx-file-dialog".into())
+            .name("yt-reflect-file-dialog".into())
             .spawn(move || {
                 let dialog = rfd::FileDialog::new();
                 let paths = if folder {
@@ -1201,7 +1201,7 @@ impl App {
         self.picker_open = true;
         let proxy = self.proxy.clone();
         let result = std::thread::Builder::new()
-            .name("convx-bg-dialog".into())
+            .name("yt-reflect-bg-dialog".into())
             .spawn(move || {
                 let picked = rfd::FileDialog::new()
                     .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
@@ -1221,7 +1221,7 @@ impl App {
     fn load_background_image(&self, path: PathBuf) {
         let proxy = self.proxy.clone();
         let _ = std::thread::Builder::new()
-            .name("convx-bg-load".into())
+            .name("yt-reflect-bg-load".into())
             .spawn(move || {
                 let pixels = decode_image_file(&path);
                 if pixels.is_some() {
@@ -3216,7 +3216,7 @@ impl App {
         let epoch = self.graphics_epoch;
         let proxy = self.proxy.clone();
         let started = std::thread::Builder::new()
-            .name("convx-driver".into())
+            .name("yt-reflect-driver".into())
             .spawn(move || {
                 let instance = GraphicsInstance::default();
                 let _ = proxy.send_event(Event::Driver { epoch, instance });
@@ -3242,7 +3242,7 @@ impl App {
         let start = instance.capture(&window).and_then(|target| {
             let sender = proxy.clone();
             std::thread::Builder::new()
-                .name("convx-gpu".into())
+                .name("yt-reflect-gpu".into())
                 .spawn(move || {
                     let renderer = Box::new(Renderer::new(window, target));
                     let _ = sender.send_event(Event::Graphics { epoch, renderer });
@@ -3681,7 +3681,7 @@ impl ApplicationHandler<Event> for App {
             self.redraw();
             return;
         }
-        let logo = convx_ui::app_logo().rgba;
+        let logo = yt_reflect_ui::app_logo().rgba;
         let (width, height) = logo.dimensions();
         let icon = winit::window::Icon::from_rgba(logo.into_raw(), width, height).ok();
         let attrs = Window::default_attributes()
@@ -3757,19 +3757,19 @@ impl ApplicationHandler<Event> for App {
                     }
                 }
             }
-            Event::Audio(convx_audio::Event::Loaded { request, info })
+            Event::Audio(yt_reflect_audio::Event::Loaded { request, info })
                 if request == self.current =>
             {
                 self.accept_track(request, info);
             }
-            Event::Audio(convx_audio::Event::Prepared { request, info }) => {
+            Event::Audio(yt_reflect_audio::Event::Prepared { request, info }) => {
                 if let Some(next) = &mut self.standby
                     && next.request == request
                 {
                     next.info = Some(info);
                 }
             }
-            Event::Audio(convx_audio::Event::Failed { request, message })
+            Event::Audio(yt_reflect_audio::Event::Failed { request, message })
                 if request == self.current =>
             {
                 let is_403 = message.contains("403") || message.contains("Forbidden");
@@ -3792,7 +3792,7 @@ impl ApplicationHandler<Event> for App {
                     self.status = Some(message);
                 }
             }
-            Event::Audio(convx_audio::Event::Failed { request, .. })
+            Event::Audio(yt_reflect_audio::Event::Failed { request, .. })
                 if self
                     .standby
                     .as_ref()
@@ -4371,9 +4371,9 @@ fn audio_smoke(path: PathBuf) -> Result<(), String> {
         .recv_timeout(Duration::from_secs(10))
         .map_err(|error| error.to_string())?
     {
-        convx_audio::Event::Failed { message, .. } => return Err(message),
-        convx_audio::Event::Loaded { .. } => {}
-        convx_audio::Event::Prepared { .. } => {
+        yt_reflect_audio::Event::Failed { message, .. } => return Err(message),
+        yt_reflect_audio::Event::Loaded { .. } => {}
+        yt_reflect_audio::Event::Prepared { .. } => {
             return Err("Unexpected transition during audio smoke test".into());
         }
     }
@@ -4411,8 +4411,8 @@ fn transition_smoke(first: PathBuf, second: PathBuf) -> Result<(), String> {
         .recv_timeout(Duration::from_secs(5))
         .map_err(|e| e.to_string())?
     {
-        convx_audio::Event::Loaded { request: 1, .. } => {}
-        convx_audio::Event::Failed { message, .. } => return Err(message),
+        yt_reflect_audio::Event::Loaded { request: 1, .. } => {}
+        yt_reflect_audio::Event::Failed { message, .. } => return Err(message),
         _ => return Err("Unexpected audio event".into()),
     }
     if !audio.prepare(1, 2, second, 600) {
@@ -4422,8 +4422,8 @@ fn transition_smoke(first: PathBuf, second: PathBuf) -> Result<(), String> {
         .recv_timeout(Duration::from_secs(5))
         .map_err(|e| e.to_string())?
     {
-        convx_audio::Event::Prepared { request: 2, .. } => {}
-        convx_audio::Event::Failed { message, .. } => return Err(message),
+        yt_reflect_audio::Event::Prepared { request: 2, .. } => {}
+        yt_reflect_audio::Event::Failed { message, .. } => return Err(message),
         _ => return Err("Second source was not prepared".into()),
     }
     let start = Instant::now();
@@ -4546,7 +4546,7 @@ fn launch(args: Vec<OsString>) -> Result<(), String> {
         if args[0] == "--audio-smoke" {
             return audio_smoke(PathBuf::from(path));
         }
-        let (info, frames) = convx_audio::inspect(Path::new(path))?;
+        let (info, frames) = yt_reflect_audio::inspect(Path::new(path))?;
         println!(
             "Decoded frames={frames} rate_hz={} channels={} codec={}",
             info.sample_rate,

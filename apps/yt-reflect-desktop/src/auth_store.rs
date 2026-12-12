@@ -2,8 +2,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
-use convx_domain::catalog::AuthSession;
-use convx_domain::innertube::InnertubeClient;
+use yt_reflect_domain::catalog::AuthSession;
+use yt_reflect_domain::innertube::InnertubeClient;
 
 const AUTH_MAX_BYTES: u64 = 256 * 1024;
 
@@ -18,7 +18,7 @@ pub fn location() -> Option<PathBuf> {
                 .map(PathBuf::from)
                 .map(|p| p.join(".config"))
         });
-    directory.map(|root| root.join("Convx").join("auth.json"))
+    directory.map(|root| root.join("YT-Reflect").join("auth.json"))
 }
 
 pub fn load() -> Option<AuthSession> {

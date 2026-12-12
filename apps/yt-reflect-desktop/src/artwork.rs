@@ -6,8 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use convx_domain::innertube::InnertubeClient;
-use convx_ui::{ArtworkPixels, Renderer, TextureId};
+use yt_reflect_domain::innertube::InnertubeClient;
+use yt_reflect_ui::{ArtworkPixels, Renderer, TextureId};
 
 const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_THUMB_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -21,7 +21,7 @@ fn thumb_cache_dir() -> Option<PathBuf> {
     let root = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
-    let dir = root?.join("Convx").join("thumbs");
+    let dir = root?.join("YT-Reflect").join("thumbs");
     let _ = fs::create_dir_all(&dir);
     Some(dir)
 }
@@ -151,7 +151,7 @@ impl ArtworkCache {
             let emit = Arc::clone(&emit);
             let cache_dir = Arc::clone(&cache_dir);
             thread::Builder::new()
-                .name(format!("convx-art-{idx}"))
+                .name(format!("yt-reflect-art-{idx}"))
                 .spawn(move || {
                     let (lock, cvar) = &*queue;
                     loop {
@@ -502,7 +502,7 @@ impl ArtworkCache {
         }
     }
 
-    pub fn sync_renderer(&self, renderer: &mut Renderer, scene: &convx_ui::Scene) {
+    pub fn sync_renderer(&self, renderer: &mut Renderer, scene: &yt_reflect_ui::Scene) {
         if let Some((_, hero)) = &self.hero {
             renderer.artwork(Some(hero));
         }

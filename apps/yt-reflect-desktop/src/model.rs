@@ -1,12 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use convx_domain::catalog::{
+use yt_reflect_domain::catalog::{
     AlbumPage, AlbumSummary, ArtistPage, CatalogItem, PlaylistPage, PlaylistSummary, SearchFilter,
     ShelfSection, Track,
 };
-use convx_domain::lyrics::Lyrics;
-use convx_domain::queue::Repeat;
-use convx_ui::ui::{
+use yt_reflect_domain::lyrics::Lyrics;
+use yt_reflect_domain::queue::Repeat;
+use yt_reflect_ui::ui::{
     SearchFilterTab, UiArtistDetail, UiCard, UiCollectionDetail, UiItemKind, UiLyricLine,
     UiLyricWord, UiPlaylistRef, UiShelf, UiTrack,
 };

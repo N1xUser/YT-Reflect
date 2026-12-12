@@ -4,7 +4,7 @@ mod imp {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use convx_ui::Rect;
+    use yt_reflect_ui::Rect;
     use winit::window::Window;
     use wry::http::{Request, Response};
     use wry::{
@@ -166,7 +166,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use convx_ui::Rect;
+    use yt_reflect_ui::Rect;
     use winit::window::Window;
 
     pub struct VideoEmbed;

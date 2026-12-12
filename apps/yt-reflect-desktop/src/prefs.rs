@@ -2,9 +2,9 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use convx_domain::equalizer::EqualizerPreset;
-use convx_domain::queue::Queue;
-use convx_ui::{AppBackgroundConfig, AudioQualityPref, GlassConfig, LyricsConfig, PlayerConfig};
+use yt_reflect_domain::equalizer::EqualizerPreset;
+use yt_reflect_domain::queue::Queue;
+use yt_reflect_ui::{AppBackgroundConfig, AudioQualityPref, GlassConfig, LyricsConfig, PlayerConfig};
 use serde::{Deserialize, Serialize};
 
 const SETTINGS_MAX: u64 = 2 * 1024 * 1024;
@@ -86,7 +86,7 @@ impl Preferences {
         if bytes.len() as u64 > SETTINGS_MAX {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Convx settings file is too large",
+                "YT-Reflect settings file is too large",
             ));
         }
         let mut prefs: Self = serde_json::from_slice(&bytes)?;
@@ -173,7 +173,7 @@ pub fn location() -> Option<PathBuf> {
                 .map(PathBuf::from)
                 .map(|p| p.join(".config"))
         });
-    directory.map(|root| root.join("Convx").join("settings.json"))
+    directory.map(|root| root.join("YT-Reflect").join("settings.json"))
 }
 
 #[cfg(test)]

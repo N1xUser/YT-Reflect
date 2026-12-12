@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use convx_audio::{Snapshot, TrackInfo};
+use yt_reflect_audio::{Snapshot, TrackInfo};
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
 };
@@ -31,7 +31,7 @@ impl SystemTransport {
         };
         let mut controls = MediaControls::new(PlatformConfig {
             dbus_name: "yt_reflect_desktop",
-            display_name: convx_ui::APP_NAME,
+            display_name: yt_reflect_ui::APP_NAME,
             hwnd,
         })
         .ok()?;

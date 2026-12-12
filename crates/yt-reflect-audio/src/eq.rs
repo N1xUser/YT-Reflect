@@ -1,4 +1,4 @@
-use convx_domain::equalizer::CENTER_HZ;
+use yt_reflect_domain::equalizer::CENTER_HZ;
 
 #[derive(Clone, Copy)]
 struct Filter {

@@ -1,5 +1,5 @@
 [package]
-name = "convx-desktop"
+name = "yt-reflect-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,13 +9,13 @@ name = "yt-reflect-desktop"
 path = "src/main.rs"
 
 [features]
-memory-profile = ["convx-ui/memory-profile"]
+memory-profile = ["yt-reflect-ui/memory-profile"]
 
 [dependencies]
 base64 = "0.22"
-convx-audio.workspace = true
-convx-domain.workspace = true
-convx-ui.workspace = true
+yt-reflect-audio.workspace = true
+yt-reflect-domain.workspace = true
+yt-reflect-ui.workspace = true
 getrandom = "0.3"
 open = "5"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

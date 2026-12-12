@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use convx_domain::{crossfade_duration_ms, crossfade_gains};
+use yt_reflect_domain::{crossfade_duration_ms, crossfade_gains};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, OutputCallbackInfo, SampleFormat, SizedSample};
 use decode::{LocalDecoder, nanos};
@@ -285,7 +285,7 @@ impl Audio {
         let clock = Arc::new(Clock::new());
         let worker_clock = Arc::clone(&clock);
         let worker = thread::Builder::new()
-            .name("convx-decoder".into())
+            .name("yt-reflect-decoder".into())
             .spawn(move || worker(rx, worker_clock, publish))?;
         Ok(Self {
             tx: Some(tx),
@@ -1193,7 +1193,7 @@ mod tests {
         });
 
         let source = StreamSource::new(format!("http://{addr}/test.wav"))
-            .with_user_agent("ConvxTest/1.0")
+            .with_user_agent("YT-ReflectTest/1.0")
             .with_mime_type("audio/wav");
 
         let (info, frames) = inspect_url(&source).expect("http stream inspect");
@@ -1219,7 +1219,7 @@ mod tests {
 
     #[test]
     fn streams_and_decodes_live_youtube_audio() {
-        let client = convx_domain::innertube::InnertubeClient::new().expect("innertube client");
+        let client = yt_reflect_domain::innertube::InnertubeClient::new().expect("innertube client");
         let resolved = client
             .resolve_audio_stream("dQw4w9WgXcQ")
             .expect("resolve live youtube stream");

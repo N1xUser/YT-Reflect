@@ -347,7 +347,7 @@ impl Renderer {
         let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
         limits.max_non_sampler_bindings = 4096;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("Convx graphics"),
+            label: Some("YT-Reflect graphics"),
             required_limits: limits,
             memory_hints: wgpu::MemoryHints::Manual {
                 suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
@@ -776,7 +776,7 @@ impl Renderer {
         let mut render = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Convx frame"),
+                label: Some("YT-Reflect frame"),
             });
         stage_buffer(
             &mut self.staging,
@@ -1570,7 +1570,7 @@ fn pass_with_clear<'a>(
     clear: wgpu::Color,
 ) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&RenderPassDescriptor {
-        label: Some("Convx surface"),
+        label: Some("YT-Reflect surface"),
         color_attachments: &[Some(RenderPassColorAttachment {
             view: target,
             resolve_target: None,

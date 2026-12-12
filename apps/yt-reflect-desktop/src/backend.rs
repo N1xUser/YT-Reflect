@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use convx_domain::catalog::{
+use yt_reflect_domain::catalog::{
     AccountInfo, AlbumPage, ArtistPage, AuthSession, CatalogItem, ExploreFeed, HistoryPage,
     HomeFeed, LibraryPage, MoodSection, NextQueuePage, PlaylistPage, ResolvedAudioStream,
     ResolvedLyrics, SearchFilter, SearchPage,
 };
-use convx_domain::innertube::InnertubeClient;
+use yt_reflect_domain::innertube::InnertubeClient;
 
 pub enum BackendJob {
     Home {
@@ -215,7 +215,7 @@ impl Backend {
             let client = client.clone();
             let emit = Arc::clone(&emit);
             thread::Builder::new()
-                .name(format!("convx-net-{worker_idx}"))
+                .name(format!("yt-reflect-net-{worker_idx}"))
                 .spawn(move || {
                     if worker_idx == 0 {
                         let _ = client.refresh_visitor_data();
@@ -242,7 +242,7 @@ impl Backend {
         let stream_client = client.clone();
         let stream_emit = Arc::clone(&emit);
         thread::Builder::new()
-            .name("convx-stream-resolve".into())
+            .name("yt-reflect-stream-resolve".into())
             .spawn(move || {
                 while let Ok(job) = stream_rx.recv() {
                     let StreamJob::Resolve {

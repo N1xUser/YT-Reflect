@@ -1,4 +1,4 @@
-use convx_domain::catalog::AuthSession;
+use yt_reflect_domain::catalog::AuthSession;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
@@ -6,8 +6,8 @@ use winit::window::WindowId;
 mod imp {
     use std::sync::{Arc, Mutex};
 
-    use convx_domain::catalog::AuthSession;
-    use convx_domain::innertube::InnertubeClient;
+    use yt_reflect_domain::catalog::AuthSession;
+    use yt_reflect_domain::innertube::InnertubeClient;
     use winit::dpi::LogicalSize;
     use winit::event_loop::ActiveEventLoop;
     use winit::window::{Window, WindowId};
@@ -50,7 +50,7 @@ mod imp {
     impl GoogleLoginWindow {
         pub fn open(event_loop: &ActiveEventLoop) -> Result<Self, String> {
             let attrs = Window::default_attributes()
-                .with_title(format!("Sign in with Google - {}", convx_ui::APP_NAME))
+                .with_title(format!("Sign in with Google - {}", yt_reflect_ui::APP_NAME))
                 .with_inner_size(LogicalSize::new(520, 700))
                 .with_min_inner_size(LogicalSize::new(420, 560));
             let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
@@ -133,7 +133,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use convx_domain::catalog::AuthSession;
+    use yt_reflect_domain::catalog::AuthSession;
     use winit::event_loop::ActiveEventLoop;
     use winit::window::WindowId;
 

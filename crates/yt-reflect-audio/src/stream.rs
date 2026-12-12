@@ -137,8 +137,8 @@ impl StreamSource {
     }
 }
 
-impl From<&convx_domain::catalog::ResolvedAudioStream> for StreamSource {
-    fn from(stream: &convx_domain::catalog::ResolvedAudioStream) -> Self {
+impl From<&yt_reflect_domain::catalog::ResolvedAudioStream> for StreamSource {
+    fn from(stream: &yt_reflect_domain::catalog::ResolvedAudioStream) -> Self {
         let mut source = Self::new(stream.url.clone())
             .with_user_agent(stream.user_agent.clone())
             .with_headers(stream.request_headers.clone())

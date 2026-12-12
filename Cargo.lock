@@ -604,66 +604,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
-name = "convx-audio"
-version = "0.1.0"
-dependencies = [
- "convx-domain",
- "cpal",
- "opus-decoder",
- "reqwest",
- "rtrb",
- "symphonia",
-]
-
-[[package]]
-name = "convx-desktop"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "convx-audio",
- "convx-domain",
- "convx-ui",
- "getrandom 0.3.4",
- "open",
- "reqwest",
- "rfd",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "souvlaki",
- "url",
- "winit",
- "winres",
- "wry",
-]
-
-[[package]]
-name = "convx-domain"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "serde",
- "serde_json",
- "url",
-]
-
-[[package]]
-name = "convx-ui"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "fontdue",
- "image",
- "memmap2",
- "naga",
- "pollster 0.4.0",
- "serde",
- "softbuffer",
- "wgpu",
- "winit",
-]
-
-[[package]]
 name = "cookie"
 version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5634,6 +5574,66 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "yt-reflect-audio"
+version = "1.0.0-beta.1"
+dependencies = [
+ "cpal",
+ "opus-decoder",
+ "reqwest",
+ "rtrb",
+ "symphonia",
+ "yt-reflect-domain",
+]
+
+[[package]]
+name = "yt-reflect-desktop"
+version = "1.0.0-beta.1"
+dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.3.4",
+ "open",
+ "reqwest",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "souvlaki",
+ "url",
+ "winit",
+ "winres",
+ "wry",
+ "yt-reflect-audio",
+ "yt-reflect-domain",
+ "yt-reflect-ui",
+]
+
+[[package]]
+name = "yt-reflect-domain"
+version = "1.0.0-beta.1"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "yt-reflect-ui"
+version = "1.0.0-beta.1"
+dependencies = [
+ "bytemuck",
+ "fontdue",
+ "image",
+ "memmap2",
+ "naga",
+ "pollster 0.4.0",
+ "serde",
+ "softbuffer",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

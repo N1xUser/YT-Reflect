@@ -63,7 +63,7 @@ unsafe impl GlobalAlloc for MeteredSystem {
 pub fn start() {
     START.set(Instant::now()).expect("profile started twice");
     let _ = std::thread::Builder::new()
-        .name("convx-memory-profile".into())
+        .name("yt-reflect-memory-profile".into())
         .spawn(|| {
             #[cfg(target_os = "windows")]
             let heap_summary = windows_heap::Sampler::new();
