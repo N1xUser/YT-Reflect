@@ -3,8 +3,11 @@ use std::process::Command;
 pub fn read_text() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let output = Command::new("powershell")
             .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| e.to_string())?;
         if !output.status.success() {

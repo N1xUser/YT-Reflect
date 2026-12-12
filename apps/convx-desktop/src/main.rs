@@ -1,3 +1,5 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod artwork;
 mod auth_store;
 mod backend;
@@ -8,6 +10,7 @@ mod memory_profile;
 mod model;
 mod prefs;
 mod transport;
+mod tray;
 mod video_embed;
 
 use std::collections::HashMap;
@@ -59,6 +62,7 @@ const AUDIO_TYPES: &[&str] = &[
 enum Event {
     Audio(convx_audio::Event),
     System(souvlaki::MediaControlEvent),
+    Tray(tray::TrayAction),
     Backend(Box<BackendEvent>),
     Artwork(ArtworkLoaded),
     VideoReady,
@@ -335,6 +339,7 @@ struct App {
     backend: Backend,
     artwork: ArtworkCache,
     transport: Option<transport::SystemTransport>,
+    tray: Option<tray::SystemTray>,
     local_media: SyncSender<LocalMediaJob>,
     prefs: Preferences,
     prefs_path: Option<PathBuf>,
@@ -539,6 +544,7 @@ impl App {
             backend,
             artwork,
             transport: None,
+            tray: None,
             local_media,
             prefs,
             prefs_path,
@@ -3686,6 +3692,12 @@ impl ApplicationHandler<Event> for App {
         match event_loop.create_window(attrs) {
             Ok(window) => {
                 self.window = Some(Arc::new(window));
+                if self.tray.is_none() && !self.smoke && !self.mood_bench.active {
+                    let proxy = self.proxy.clone();
+                    self.tray = tray::SystemTray::spawn(move |action| {
+                        let _ = proxy.send_event(Event::Tray(action));
+                    });
+                }
                 self.redraw();
             }
             Err(error) => {
@@ -3802,6 +3814,20 @@ impl ApplicationHandler<Event> for App {
                 self.picker_open = false;
                 self.add_local_paths(paths, true);
             }
+            Event::Tray(tray::TrayAction::Show) => {
+                if let Some(window) = &self.window {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.focus_window();
+                    self.hidden = false;
+                    self.redraw();
+                }
+            }
+            Event::Tray(tray::TrayAction::Exit) => {
+                self.tray = None;
+                event_loop.exit();
+                return;
+            }
             Event::BackgroundImage { path, pixels } => {
                 self.picker_open = false;
                 if let Some(art) = pixels {
@@ -3839,7 +3865,14 @@ impl ApplicationHandler<Event> for App {
             return;
         };
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if self.tray.is_some() && !self.smoke && !self.mood_bench.active {
+                    window.set_visible(false);
+                    self.hide_window();
+                } else {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::RedrawRequested => self.render(event_loop),
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 || window.is_minimized() == Some(true) {
@@ -4189,6 +4222,7 @@ impl ApplicationHandler<Event> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.checkpoint();
+        self.tray = None;
         self.transport = None;
         self.audio.shutdown();
         self.release_graphics();

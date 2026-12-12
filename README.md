@@ -6,7 +6,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/02_home.png" alt="Youtube Reflect Home" width="100%" />
+  <img src="docs/screenshots/demo.gif" alt="Youtube Reflect Demo" width="100%" />
 </p>
 
 ## About the Project
@@ -42,12 +42,21 @@ Youtube Reflect welcomes you with a minimal centered logo screen that gently sca
 Browse personalized shelves, quick mood chips, curated radio stations, and colorful Moods & Genres cards with artwork previews.
 
 <p align="center">
-  <img src="docs/screenshots/03_radio.png" alt="Radio View" width="90%" />
+  <img src="docs/screenshots/02_home.png" alt="Youtube Reflect Home" width="90%" />
 </p>
 
-<p align="center">
-  <img src="docs/screenshots/04_explore.png" alt="Explore Moods and Genres" width="90%" />
-</p>
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/03_radio.png" alt="Radio View" width="100%" />
+      <p align="center"><strong>Radio</strong></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/04_explore.png" alt="Explore Moods and Genres" width="100%" />
+      <p align="center"><strong>Explore Moods &amp; Genres</strong></p>
+    </td>
+  </tr>
+</table>
 
 ### Your Library & Live Search
 
