@@ -23,7 +23,7 @@ Instead of wrapping a web page in a heavy browser, Youtube Reflect renders its e
 - **Customizable Liquid Glass Look**: Fine-tune blur radius, refraction, vibrancy, tint opacity, rim thickness, frost grain, and background modes in real time with a live preview.
 - **Built-In Sound Shaping**: Adjust a 10-band equalizer with instant presets (`Flat`, `Bass`, `Vocal`, `Treble`), configure gapless playback or crossfade, and choose your preferred streaming audio quality.
 - **Local Music Support**: Drag and drop local audio files or scan folders directly into your playback queue (FLAC, MP3, AAC, Opus, WAV, ALAC, Vorbis).
-- **Native OS Integration**: Works with system media keys and desktop media overlays on both Windows and Linux.
+- **Native OS Integration**: Works with system media keys, desktop media overlays on Windows and Linux, and background system tray playback on Windows (closing the window minimizes to the tray; right-click the tray icon and choose `Exit` to quit completely).
 
 ---
 
@@ -177,6 +177,7 @@ The Cargo workspace is organized into four crates with clear ownership boundarie
   - `src/model.rs`: Unified `PlayQueue` (local files and YouTube tracks) and view-model mapping between `convx-domain` and `convx-ui`.
   - `src/prefs.rs`: Atomic JSON persistence for `GlassConfig`, `AppBackgroundConfig`, `PlayerConfig`, `LyricsConfig`, sidebar state, equalizer gains, crossfade, and local history/likes.
   - `src/transport.rs`: System media transport adapter (SMTC on Windows, MPRIS D-Bus on Linux).
+  - `src/tray.rs`: Native Windows system tray icon (`Shell_NotifyIconW`) with left-click restore and right-click context menu (`Open Youtube Reflect`, `Exit`), keeping audio playback alive in the background when the main window is closed while releasing GPU resources until restored.
   - `src/video_embed.rs`: Optional child WebView2 YouTube video surface on Windows synchronized to the Now Playing `Video` viewport while audio continues through `convx-audio`.
 
 ### Technical Highlights
