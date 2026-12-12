@@ -4742,7 +4742,13 @@ fn compose_toggle_row(
     action: UiAction,
     pal: &Palette,
 ) {
+    let prev_layer = scene.layer();
+    let in_base_visible =
+        prev_layer == Layer::Base && rect.y >= 58.0 && rect.y + rect.h <= pal.dock_top;
     scene.solid(rect, 14.0, pal.surface);
+    if in_base_visible {
+        scene.set_layer(Layer::Overlay);
+    }
     scene.text_styled(
         Rect::new(rect.x + 14.0, rect.y + 13.0, rect.w - 86.0, 18.0),
         13.5,
@@ -4767,6 +4773,9 @@ fn compose_toggle_row(
         sw.x + 3.0
     };
     scene.solid(Rect::new(knob_x, sw.y + 3.0, 20.0, 20.0), 10.0, pal.white);
+    if in_base_visible {
+        scene.set_layer(prev_layer);
+    }
     hits.push(Hit {
         bounds: rect,
         action,
@@ -7148,7 +7157,7 @@ fn pill_button_base(
 ) {
     let hovered = is_hovered(hover, &action);
     let prev_layer = scene.layer();
-    let can_glass = rect.y >= 58.0;
+    let can_glass = rect.y >= 58.0 && rect.y + rect.h <= pal.dock_top;
     if active && can_glass {
         scene.glass_styled(Glass {
             bounds: rect,

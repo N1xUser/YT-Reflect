@@ -1411,7 +1411,6 @@ impl App {
                     .as_ref()
                     .and_then(|p| p.continuation.clone())
                 {
-                    self.search_loading = true;
                     self.loading_more = true;
                     self.backend.send(BackendJob::SearchMore {
                         epoch: self.search_epoch,
