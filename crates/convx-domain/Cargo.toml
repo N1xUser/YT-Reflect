@@ -1,0 +1,11 @@
+[package]
+name = "convx-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+url = "2"

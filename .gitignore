@@ -1,0 +1,16 @@
+/target/
+**/*.rs.bk
+*.pdb
+
+.DS_Store
+Thumbs.db
+desktop.ini
+
+.vscode/
+.idea/
+*.swp
+*.swo
+
+auth.json
+settings.json
+*.log

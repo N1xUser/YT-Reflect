@@ -1,0 +1,439 @@
+struct Quad {
+    bounds: vec4<f32>,
+    color: vec4<f32>,
+    uv: vec4<f32>,
+    style: vec4<f32>,
+    uv_clip: vec4<f32>,
+}
+
+struct Vertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) local: vec2<f32>,
+    @location(2) @interpolate(flat) size: vec2<f32>,
+    @location(3) @interpolate(flat) color: vec4<f32>,
+    @location(4) @interpolate(flat) style: vec4<f32>,
+    @location(5) @interpolate(flat) uv_clip: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> screen: vec4<f32>;
+@group(0) @binding(1) var glyphs: texture_2d<f32>;
+@group(0) @binding(2) var artwork: texture_2d<f32>;
+@group(0) @binding(3) var linear: sampler;
+@group(0) @binding(4) var background: texture_2d<f32>;
+@group(0) @binding(5) var thumbs: texture_2d<f32>;
+@group(0) @binding(6) var wallpaper: texture_2d<f32>;
+@group(0) @binding(7) var logo: texture_2d<f32>;
+
+fn sd_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
+}
+
+fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fn sd_triangle(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
+    let e0 = p1 - p0;
+    let e1 = p2 - p1;
+    let e2 = p0 - p2;
+    let v0 = p - p0;
+    let v1 = p - p1;
+    let v2 = p - p2;
+    let pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6), 0.0, 1.0);
+    let pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6), 0.0, 1.0);
+    let pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6), 0.0, 1.0);
+    let s = sign(e0.x * e2.y - e0.y * e2.x);
+    let d0 = vec2<f32>(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x));
+    let d1 = vec2<f32>(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x));
+    let d2 = vec2<f32>(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x));
+    let d = min(min(d0, d1), d2);
+    return -sqrt(d.x) * sign(d.y);
+}
+
+fn sd_ring(p: vec2<f32>, r: f32, thick: f32) -> f32 {
+    return abs(length(p) - r) - thick;
+}
+
+fn sd_star5(p_in: vec2<f32>, r: f32, rf: f32) -> f32 {
+    let k1 = vec2<f32>(0.80901699, -0.58778525);
+    let k2 = vec2<f32>(-k1.x, k1.y);
+    var p = vec2<f32>(abs(p_in.x), -p_in.y);
+    p = p - 2.0 * max(dot(k1, p), 0.0) * k1;
+    p = p - 2.0 * max(dot(k2, p), 0.0) * k2;
+    p.x = abs(p.x);
+    p.y = p.y - r;
+    let ba = rf * vec2<f32>(-k1.y, k1.x) - vec2<f32>(0.0, 1.0);
+    let h = clamp(dot(p, ba) / dot(ba, ba), 0.0, r);
+    return length(p - ba * h) * sign(p.y * ba.x - p.x * ba.y);
+}
+
+fn sd_heart(p_in: vec2<f32>) -> f32 {
+    var p = vec2<f32>(abs(p_in.x), 0.52 - p_in.y);
+    if (p.y + p.x > 1.0) {
+        return sqrt(dot(p - vec2<f32>(0.25, 0.75), p - vec2<f32>(0.25, 0.75))) - sqrt(2.0) / 4.0;
+    }
+    let a = dot(p - vec2<f32>(0.0, 1.0), p - vec2<f32>(0.0, 1.0));
+    let t = 0.5 * max(p.x + p.y, 0.0);
+    let b = dot(p - vec2<f32>(t, t), p - vec2<f32>(t, t));
+    return sqrt(min(a, b)) * sign(p.x - p.y);
+}
+
+fn icon_sdf(id: u32, p: vec2<f32>) -> f32 {
+    let st = 0.075;
+    if (id == 1u) {
+        let roof = sd_triangle(p, vec2<f32>(0.0, -0.76), vec2<f32>(0.78, -0.02), vec2<f32>(-0.78, -0.02));
+        let body = sd_box(p - vec2<f32>(0.0, 0.30), vec2<f32>(0.54, 0.44), 0.08);
+        let door = sd_box(p - vec2<f32>(0.0, 0.48), vec2<f32>(0.18, 0.28), 0.04);
+        return max(min(roof, body), -door);
+    } else if (id == 2u) {
+        let dot_c = length(p) - 0.14;
+        let r1 = sd_ring(p, 0.38, 0.065);
+        let r2 = sd_ring(p, 0.66, 0.065);
+        let arc_mask = abs(p.y) - abs(p.x) * 1.15;
+        let arcs = max(min(r1, r2), arc_mask);
+        return min(dot_c, arcs);
+    } else if (id == 3u) {
+        let top = sd_box(p - vec2<f32>(0.0, -0.58), vec2<f32>(0.42, 0.055), 0.055);
+        let mid = sd_box(p - vec2<f32>(0.0, -0.36), vec2<f32>(0.56, 0.055), 0.055);
+        let card = sd_box(p - vec2<f32>(0.0, 0.22), vec2<f32>(0.68, 0.48), 0.12);
+        let note_head = length(p - vec2<f32>(-0.08, 0.38)) - 0.13;
+        let note_stem = sd_segment(p, vec2<f32>(0.04, 0.36), vec2<f32>(0.04, -0.06)) - 0.05;
+        let note_flag = sd_segment(p, vec2<f32>(0.04, -0.06), vec2<f32>(0.24, 0.04)) - 0.05;
+        let note = min(note_head, min(note_stem, note_flag));
+        return min(min(top, mid), max(card, -note));
+    } else if (id == 4u) {
+        let b1 = sd_box(p - vec2<f32>(-0.34, -0.34), vec2<f32>(0.26, 0.26), 0.10);
+        let b2 = sd_box(p - vec2<f32>(0.34, -0.34), vec2<f32>(0.26, 0.26), 0.10);
+        let b3 = sd_box(p - vec2<f32>(-0.34, 0.34), vec2<f32>(0.26, 0.26), 0.10);
+        let b4 = sd_box(p - vec2<f32>(0.34, 0.34), vec2<f32>(0.26, 0.26), 0.10);
+        return min(min(b1, b2), min(b3, b4));
+    } else if (id == 5u) {
+        let c = sd_ring(p - vec2<f32>(-0.12, -0.12), 0.44, 0.085);
+        let h = sd_segment(p, vec2<f32>(0.20, 0.20), vec2<f32>(0.68, 0.68)) - 0.095;
+        return min(c, h);
+    } else if (id == 6u) {
+        return sd_triangle(p, vec2<f32>(-0.42, -0.60), vec2<f32>(0.62, 0.0), vec2<f32>(-0.42, 0.60)) - 0.08;
+    } else if (id == 7u) {
+        let l = sd_box(p - vec2<f32>(-0.28, 0.0), vec2<f32>(0.16, 0.58), 0.10);
+        let r = sd_box(p - vec2<f32>(0.28, 0.0), vec2<f32>(0.16, 0.58), 0.10);
+        return min(l, r);
+    } else if (id == 8u) {
+        let t1 = sd_triangle(p, vec2<f32>(0.02, -0.46), vec2<f32>(0.02, 0.46), vec2<f32>(-0.68, 0.0)) - 0.06;
+        let t2 = sd_triangle(p, vec2<f32>(0.68, -0.46), vec2<f32>(0.68, 0.46), vec2<f32>(-0.02, 0.0)) - 0.06;
+        return min(t1, t2);
+    } else if (id == 9u) {
+        let t1 = sd_triangle(p, vec2<f32>(-0.68, -0.46), vec2<f32>(0.02, 0.0), vec2<f32>(-0.68, 0.46)) - 0.06;
+        let t2 = sd_triangle(p, vec2<f32>(-0.02, -0.46), vec2<f32>(0.68, 0.0), vec2<f32>(-0.02, 0.46)) - 0.06;
+        return min(t1, t2);
+    } else if (id == 10u) {
+        let h = sd_heart(p * 0.92);
+        return abs(h) - 0.065;
+    } else if (id == 11u) {
+        return sd_heart(p * 0.92);
+    } else if (id == 12u) {
+        return abs(sd_star5(p, 0.72, 0.44)) - 0.065;
+    } else if (id == 13u) {
+        return sd_star5(p, 0.72, 0.44);
+    } else if (id == 14u) {
+        let d1 = length(p - vec2<f32>(-0.48, 0.0)) - 0.13;
+        let d2 = length(p) - 0.13;
+        let d3 = length(p - vec2<f32>(0.48, 0.0)) - 0.13;
+        return min(d1, min(d2, d3));
+    } else if (id == 15u) {
+        let s1 = sd_segment(p, vec2<f32>(0.24, -0.52), vec2<f32>(-0.28, 0.0)) - 0.10;
+        let s2 = sd_segment(p, vec2<f32>(-0.28, 0.0), vec2<f32>(0.24, 0.52)) - 0.10;
+        return min(s1, s2);
+    } else if (id == 16u) {
+        let s1 = sd_segment(p, vec2<f32>(-0.24, -0.52), vec2<f32>(0.28, 0.0)) - 0.10;
+        let s2 = sd_segment(p, vec2<f32>(0.28, 0.0), vec2<f32>(-0.24, 0.52)) - 0.10;
+        return min(s1, s2);
+    } else if (id == 17u) {
+        let box_s = abs(sd_box(p - vec2<f32>(0.0, 0.24), vec2<f32>(0.48, 0.44), 0.10)) - st;
+        let cut = sd_box(p - vec2<f32>(0.0, -0.22), vec2<f32>(0.28, 0.24), 0.0);
+        let stem = sd_segment(p, vec2<f32>(0.0, 0.20), vec2<f32>(0.0, -0.64)) - st;
+        let a1 = sd_segment(p, vec2<f32>(0.0, -0.64), vec2<f32>(-0.26, -0.36)) - st;
+        let a2 = sd_segment(p, vec2<f32>(0.0, -0.64), vec2<f32>(0.26, -0.36)) - st;
+        return min(max(box_s, -cut), min(stem, min(a1, a2)));
+    } else if (id == 18u) {
+        let dot_top = length(p - vec2<f32>(0.0, -0.46)) - 0.11;
+        let stem = sd_box(p - vec2<f32>(0.0, 0.16), vec2<f32>(0.09, 0.36), 0.06);
+        return min(dot_top, stem);
+    } else if (id == 19u || id == 20u || id == 21u) {
+        let spk = sd_box(p - vec2<f32>(-0.48, 0.0), vec2<f32>(0.18, 0.22), 0.05);
+        let cone = sd_triangle(p, vec2<f32>(-0.42, 0.0), vec2<f32>(0.02, -0.48), vec2<f32>(0.02, 0.48)) - 0.04;
+        var d = min(spk, cone);
+        if (id == 19u) {
+            let x1 = sd_segment(p, vec2<f32>(0.26, -0.22), vec2<f32>(0.68, 0.22)) - 0.07;
+            let x2 = sd_segment(p, vec2<f32>(0.68, -0.22), vec2<f32>(0.26, 0.22)) - 0.07;
+            d = min(d, min(x1, x2));
+        } else {
+            let w1 = max(sd_ring(p - vec2<f32>(0.06, 0.0), 0.30, 0.06), -(p.x - 0.14));
+            d = min(d, w1);
+            if (id == 21u) {
+                let w2 = max(sd_ring(p - vec2<f32>(0.06, 0.0), 0.56, 0.06), -(p.x - 0.18));
+                d = min(d, w2);
+            }
+        }
+        return d;
+    } else if (id == 22u) {
+        let bubble = abs(sd_box(p - vec2<f32>(0.0, -0.08), vec2<f32>(0.60, 0.48), 0.18)) - st;
+        let tail = sd_segment(p, vec2<f32>(-0.24, 0.40), vec2<f32>(-0.44, 0.66)) - st;
+        let q1 = length(p - vec2<f32>(-0.18, -0.10)) - 0.11;
+        let q2 = length(p - vec2<f32>(0.18, -0.10)) - 0.11;
+        return min(min(bubble, tail), min(q1, q2));
+    } else if (id == 23u) {
+        let l1 = sd_box(p - vec2<f32>(0.0, -0.44), vec2<f32>(0.62, 0.075), 0.075);
+        let l2 = sd_box(p - vec2<f32>(0.0, 0.0), vec2<f32>(0.62, 0.075), 0.075);
+        let l3 = sd_box(p - vec2<f32>(-0.12, 0.44), vec2<f32>(0.50, 0.075), 0.075);
+        return min(l1, min(l2, l3));
+    } else if (id == 24u) {
+        let r1 = max(sd_ring(p - vec2<f32>(0.0, 0.06), 0.58, 0.065), p.y - 0.34);
+        let r2 = max(sd_ring(p - vec2<f32>(0.0, 0.06), 0.34, 0.065), p.y - 0.24);
+        let tri = sd_triangle(p, vec2<f32>(0.0, 0.14), vec2<f32>(0.34, 0.64), vec2<f32>(-0.34, 0.64)) - 0.03;
+        return min(min(r1, r2), tri);
+    } else if (id == 25u) {
+        let ring = sd_ring(p, 0.62, 0.075);
+        let h1 = sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.0, -0.36)) - 0.07;
+        let h2 = sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.28, 0.18)) - 0.07;
+        return min(ring, min(h1, h2));
+    } else if (id == 26u || id == 27u) {
+        let ring = abs(sd_box(p, vec2<f32>(0.58, 0.38), 0.22)) - 0.07;
+        let dot_c = select(1.0, length(p) - 0.14, id == 27u);
+        return min(ring, dot_c);
+    } else if (id == 28u) {
+        let b1 = sd_box(p - vec2<f32>(-0.46, 0.14), vec2<f32>(0.11, 0.48), 0.08);
+        let b2 = sd_box(p - vec2<f32>(0.0, -0.06), vec2<f32>(0.11, 0.66), 0.08);
+        let b3 = sd_box(p - vec2<f32>(0.46, 0.22), vec2<f32>(0.11, 0.40), 0.08);
+        return min(b1, min(b2, b3));
+    } else if (id == 29u) {
+        let head = length(p - vec2<f32>(-0.22, 0.40)) - 0.22;
+        let stem = sd_segment(p, vec2<f32>(-0.04, 0.38), vec2<f32>(-0.04, -0.54)) - 0.08;
+        let flag = sd_segment(p, vec2<f32>(-0.04, -0.54), vec2<f32>(0.42, -0.32)) - 0.09;
+        return min(head, min(stem, flag));
+    } else if (id == 30u) {
+        let s1 = sd_segment(p, vec2<f32>(-0.46, -0.46), vec2<f32>(0.46, 0.46)) - 0.09;
+        let s2 = sd_segment(p, vec2<f32>(0.46, -0.46), vec2<f32>(-0.46, 0.46)) - 0.09;
+        return min(s1, s2);
+    } else if (id == 31u) {
+        let body = sd_box(p - vec2<f32>(0.0, 0.12), vec2<f32>(0.68, 0.46), 0.12);
+        let tab = sd_box(p - vec2<f32>(-0.26, -0.34), vec2<f32>(0.34, 0.16), 0.08);
+        return min(body, tab);
+    } else if (id == 32u) {
+        let h = sd_box(p, vec2<f32>(0.54, 0.09), 0.07);
+        let v = sd_box(p, vec2<f32>(0.09, 0.54), 0.07);
+        return min(h, v);
+    } else if (id == 33u) {
+        let frame = abs(sd_box(p, vec2<f32>(0.68, 0.54), 0.14)) - 0.065;
+        let div = sd_box(p - vec2<f32>(-0.22, 0.0), vec2<f32>(0.055, 0.50), 0.03);
+        return min(frame, div);
+    } else if (id == 34u) {
+        let s1 = sd_segment(p, vec2<f32>(-0.56, -0.34), vec2<f32>(0.56, 0.34)) - 0.075;
+        let s2 = sd_segment(p, vec2<f32>(-0.56, 0.34), vec2<f32>(0.56, -0.34)) - 0.075;
+        let a1 = sd_triangle(p, vec2<f32>(0.36, -0.52), vec2<f32>(0.72, -0.34), vec2<f32>(0.36, -0.16));
+        let a2 = sd_triangle(p, vec2<f32>(0.36, 0.16), vec2<f32>(0.72, 0.34), vec2<f32>(0.36, 0.52));
+        return min(min(s1, s2), min(a1, a2));
+    } else if (id == 35u) {
+        let cap = sd_box(p - vec2<f32>(0.0, -0.20), vec2<f32>(0.24, 0.38), 0.24);
+        let arc = max(sd_ring(p - vec2<f32>(0.0, -0.04), 0.44, 0.065), -p.y);
+        let stem = sd_segment(p, vec2<f32>(0.0, 0.40), vec2<f32>(0.0, 0.70)) - 0.065;
+        let base = sd_segment(p, vec2<f32>(-0.26, 0.70), vec2<f32>(0.26, 0.70)) - 0.065;
+        return min(min(cap, arc), min(stem, base));
+    } else if (id == 36u) {
+        let ring = max(sd_ring(p, 0.52, 0.08), -(p.x - p.y * 0.3));
+        let ring2 = max(sd_ring(p, 0.52, 0.08), (p.x - 0.12));
+        let tip = sd_triangle(p, vec2<f32>(0.28, -0.74), vec2<f32>(0.64, -0.38), vec2<f32>(0.18, -0.34));
+        return min(min(ring, ring2), tip);
+    } else if (id == 37u) {
+        let h1 = length(p - vec2<f32>(-0.22, -0.26)) - 0.22;
+        let b1 = sd_box(p - vec2<f32>(-0.22, 0.34), vec2<f32>(0.34, 0.24), 0.18);
+        let h2 = length(p - vec2<f32>(0.32, -0.20)) - 0.17;
+        let b2 = sd_box(p - vec2<f32>(0.34, 0.34), vec2<f32>(0.26, 0.20), 0.14);
+        return min(min(h1, b1), min(h2, b2));
+    } else if (id == 38u) {
+        let outer = sd_ring(p, 0.46, 0.14);
+        let hole = length(p) - 0.22;
+        let c1 = sd_box(p, vec2<f32>(0.14, 0.72), 0.06);
+        let c2 = sd_box(p, vec2<f32>(0.72, 0.14), 0.06);
+        return max(min(outer, min(c1, c2)), -hole);
+    } else if (id == 39u) {
+        let ring = sd_ring(p, 0.68, 0.07);
+        let stem = sd_segment(p, vec2<f32>(0.0, -0.36), vec2<f32>(0.0, 0.30)) - 0.075;
+        let l1 = sd_segment(p, vec2<f32>(0.0, 0.34), vec2<f32>(-0.26, 0.08)) - 0.075;
+        let l2 = sd_segment(p, vec2<f32>(0.0, 0.34), vec2<f32>(0.26, 0.08)) - 0.075;
+        return min(ring, min(stem, min(l1, l2)));
+    } else if (id == 40u) {
+        let h = sd_box(p, vec2<f32>(0.58, 0.08), 0.08);
+        let v = sd_box(p, vec2<f32>(0.08, 0.58), 0.08);
+        let c = length(p) - 0.24;
+        return min(c, min(h, v));
+    } else if (id == 41u) {
+        let b = sd_box(p - vec2<f32>(0.0, 0.18), vec2<f32>(0.58, 0.28), 0.24);
+        let c1 = length(p - vec2<f32>(-0.18, -0.06)) - 0.30;
+        let c2 = length(p - vec2<f32>(0.22, 0.0)) - 0.24;
+        return min(b, min(c1, c2));
+    } else if (id == 42u) {
+        let lid = sd_box(p - vec2<f32>(0.0, -0.48), vec2<f32>(0.58, 0.07), 0.04);
+        let body = abs(sd_box(p - vec2<f32>(0.0, 0.14), vec2<f32>(0.44, 0.48), 0.08)) - 0.07;
+        return min(lid, body);
+    } else if (id == 43u) {
+        let box_s = abs(sd_box(p, vec2<f32>(0.62, 0.52), 0.12)) - 0.07;
+        let bar = sd_box(p - vec2<f32>(0.24, 0.0), vec2<f32>(0.055, 0.46), 0.03);
+        return min(box_s, bar);
+    } else if (id == 44u) {
+        let head = length(p - vec2<f32>(0.0, -0.26)) - 0.26;
+        let body = sd_box(p - vec2<f32>(0.0, 0.38), vec2<f32>(0.44, 0.26), 0.20);
+        return min(head, body);
+    }
+    return 1.0;
+}
+
+fn sample_glyph_bounded(
+    p: vec2<f32>,
+    cmin: vec2<f32>,
+    cmax: vec2<f32>,
+    inv_size: vec2<f32>,
+) -> f32 {
+    let pad = inv_size * 0.5;
+    let inside_min = smoothstep(cmin - pad, cmin + pad, p);
+    let inside_max = 1.0 - smoothstep(cmax - pad, cmax + pad, p);
+    let in_bounds = inside_min.x * inside_min.y * inside_max.x * inside_max.y;
+    if (in_bounds <= 0.0) {
+        return 0.0;
+    }
+    let safe_min = cmin + pad;
+    let safe_max = max(safe_min, cmax - pad);
+    let safe_p = clamp(p, safe_min, safe_max);
+    return textureSampleLevel(glyphs, linear, safe_p, 0.0).r * in_bounds;
+}
+
+@vertex
+fn rectangle(
+    @builtin(vertex_index) id: u32,
+    @location(0) bounds: vec4<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) uv: vec4<f32>,
+    @location(3) style: vec4<f32>,
+    @location(4) uv_clip: vec4<f32>
+) -> Vertex {
+    let k = array(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0)
+    )[id];
+    let local = k * bounds.zw;
+    let px = local + bounds.xy;
+    let ndc = px / screen.xy * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    return Vertex(vec4<f32>(ndc, 0.0, 1.0), k * uv.zw + uv.xy, local, bounds.zw, color, style, uv_clip);
+}
+
+@fragment
+fn ink(v: Vertex) -> @location(0) vec4<f32> {
+    let kind = u32(round(v.style.y));
+    let radius = min(v.style.x, min(v.size.x, v.size.y) * 0.5);
+    let q = abs(v.local - v.size * 0.5) - v.size * 0.5 + vec2<f32>(radius);
+    let edge = min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - radius;
+    let coverage = 1.0 - smoothstep(-0.75, 0.75, edge);
+    let glyph_size = vec2<f32>(textureDimensions(glyphs));
+    let uv_scale = vec2<f32>(4096.0) / glyph_size;
+    let glyph_uv = v.uv * uv_scale;
+    let mask = textureSampleLevel(glyphs, linear, glyph_uv, 0.0).r;
+    let photo = textureSampleLevel(artwork, linear, v.uv, 0.0);
+    let thumb = textureSampleLevel(thumbs, linear, v.uv, 0.0);
+    let wall = textureSampleLevel(wallpaper, linear, v.uv, 0.0);
+    var rgb = v.color.rgb;
+    var alpha = v.color.a * coverage;
+    if (kind == 1u) {
+        if (v.style.w > 0.01) {
+            let inv_size = 1.0 / glyph_size;
+            let clip_min = v.uv_clip.xy * uv_scale;
+            let clip_max = v.uv_clip.zw * uv_scale;
+            let sigma = max(v.style.w, 0.5);
+            let step_px = max(sigma * 0.78, 0.75);
+            let step_uv = vec2<f32>(step_px) * inv_size;
+            let inv_two_sigma2 = 0.5 / (sigma * sigma);
+            var acc = 0.0;
+            var wsum = 0.0;
+            for (var iy: i32 = -2; iy <= 2; iy = iy + 1) {
+                let dy = f32(iy) * step_px;
+                for (var ix: i32 = -2; ix <= 2; ix = ix + 1) {
+                    let dx = f32(ix) * step_px;
+                    let w = exp(-(dx * dx + dy * dy) * inv_two_sigma2);
+                    let off = vec2<f32>(f32(ix), f32(iy)) * step_uv;
+                    acc += sample_glyph_bounded(glyph_uv + off, clip_min, clip_max, inv_size) * w;
+                    wsum += w;
+                }
+            }
+            alpha = v.color.a * clamp(acc / max(wsum, 1e-5), 0.0, 1.0);
+        } else {
+            alpha = v.color.a * mask;
+        }
+    } else if (kind == 2u) {
+        rgb = photo.rgb;
+        alpha = photo.a * coverage * v.color.a;
+    } else if (kind == 3u) {
+        rgb = thumb.rgb;
+        alpha = thumb.a * coverage * v.color.a;
+    } else if (kind == 4u) {
+        let cutoff = v.style.z * v.size.x;
+        alpha = v.color.a * mask * (1.0 - smoothstep(cutoff - 0.8, cutoff + 0.8, v.local.x));
+    } else if (kind == 5u) {
+        let thick = max(v.style.z, 1.0);
+        let ring = (1.0 - smoothstep(-0.75, 0.75, edge)) * smoothstep(-thick - 0.75, -thick + 0.75, edge);
+        alpha = v.color.a * ring;
+    } else if (kind == 6u) {
+        let p = (v.local / max(v.size, vec2<f32>(1.0)) - vec2<f32>(0.5)) * 2.0;
+        let d = icon_sdf(u32(round(v.style.z)), p);
+        let aa = max(fwidth(d), 0.04);
+        alpha = v.color.a * (1.0 - smoothstep(-aa, aa, d));
+    } else if (kind == 7u) {
+        let blur = max(v.style.z, 1.0);
+        let inner = v.size * 0.5 - vec2<f32>(blur);
+        let r = min(radius, min(inner.x, inner.y));
+        let sq = abs(v.local - v.size * 0.5) - inner + vec2<f32>(r);
+        let sd = min(max(sq.x, sq.y), 0.0) + length(max(sq, vec2<f32>(0.0))) - r;
+        let falloff = 1.0 - smoothstep(-blur * 0.35, blur, sd);
+        rgb = vec3<f32>(0.0);
+        alpha = v.color.a * falloff * falloff;
+    } else if (kind == 8u) {
+        let mid_y = v.size.y * 0.5;
+        let amp = max(v.size.y * 0.26, 1.5);
+        let wave_y = mid_y + sin(v.local.x * 0.16 + v.style.z) * amp;
+        let dist = abs(v.local.y - wave_y);
+        let thick = max(v.style.w, 2.0);
+        let wave_cov = 1.0 - smoothstep(thick * 0.5 - 0.75, thick * 0.5 + 0.75, dist);
+        let end_fade = smoothstep(0.0, 2.0, v.local.x) * (1.0 - smoothstep(v.size.x - 2.0, v.size.x, v.local.x));
+        alpha = v.color.a * wave_cov * end_fade;
+    } else if (kind == 9u) {
+        rgb = wall.rgb;
+        alpha = wall.a * coverage * v.color.a;
+    } else if (kind == 10u) {
+        let icon = textureSampleLevel(logo, linear, v.uv, 0.0);
+        rgb = icon.rgb;
+        alpha = icon.a * coverage * v.color.a;
+    }
+    return vec4<f32>(rgb * alpha, alpha);
+}
+
+struct ScreenVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn fullscreen(@builtin(vertex_index) idx: u32) -> ScreenVertex {
+    let uv = vec2<f32>(f32((idx << 1u) & 2u), f32(idx & 2u));
+    return ScreenVertex(vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0), uv);
+}
+
+@fragment
+fn present_scene(v: ScreenVertex) -> @location(0) vec4<f32> {
+    return textureSampleLevel(background, linear, v.uv, 0.0);
+}

@@ -1,0 +1,1615 @@
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::StagingBelt;
+use wgpu::{
+    BindGroup, BindGroupLayout, BindingType, BlendState, Buffer, BufferUsages, ColorTargetState,
+    CommandEncoder, Device, Extent3d, LoadOp, Queue, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, Sampler, ShaderModule, ShaderStages, StoreOp, Texture,
+    TextureFormat, TextureUsages, TextureView, VertexBufferLayout,
+};
+use winit::window::Window;
+
+use crate::text::{ATLAS, TextAtlas, TextStyle};
+use crate::{
+    ArtworkPixels, Color, Element, Glass, GlassConfig, GlassStyle, Icon, Rect, Scene, TextureId,
+};
+
+const SCENE: TextureFormat = TextureFormat::Rgba8Unorm;
+const MAX_QUADS: usize = 16384;
+const MAX_GLASS: usize = 64;
+const MAX_EDGE_BLURS: usize = 8;
+const BLUR_STAGES: usize = 5;
+const THUMB_ATLAS: u32 = 4096;
+const THUMB_GRID: u32 = 16;
+const THUMB_CELL: u32 = THUMB_ATLAS / THUMB_GRID;
+const THUMB_INNER: u32 = THUMB_CELL - 2;
+const THUMB_SLOTS: usize = (THUMB_GRID * THUMB_GRID) as usize;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Quad {
+    bounds: [f32; 4],
+    color: [f32; 4],
+    uv: [f32; 4],
+    style: [f32; 4],
+    uv_clip: [f32; 4],
+}
+
+const FULL_UV_CLIP: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+const QUAD_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    0 => Float32x4,
+    1 => Float32x4,
+    2 => Float32x4,
+    3 => Float32x4,
+    4 => Float32x4
+];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Optics {
+    source: [f32; 4],
+    rect: [f32; 4],
+    optics: [f32; 4],
+    tint: [f32; 4],
+    radii: [f32; 4],
+    lighting: [f32; 4],
+    extra: [f32; 4],
+    highlight_rgb: [f32; 4],
+}
+
+pub enum DrawResult {
+    Presented,
+    Deferred,
+    Hidden,
+    SurfaceLost,
+}
+
+#[derive(Clone, Copy)]
+struct ThumbSlot {
+    id: TextureId,
+    used: u64,
+    dims: [u32; 2],
+}
+
+struct ThumbnailAtlas {
+    texture: Texture,
+    slots: [Option<ThumbSlot>; THUMB_SLOTS],
+    lookup: HashMap<TextureId, usize>,
+    tick: u64,
+}
+
+impl ThumbnailAtlas {
+    fn new(device: &Device) -> Self {
+        let texture = texture(
+            device,
+            "Thumbnail atlas",
+            1,
+            1,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureUsages::COPY_DST,
+        );
+        Self {
+            texture,
+            slots: [None; THUMB_SLOTS],
+            lookup: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn upload(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        id: TextureId,
+        pixels: &ArtworkPixels,
+    ) -> bool {
+        let (src_w, src_h) = pixels.rgba.dimensions();
+        if src_w == 0 || src_h == 0 {
+            return false;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let slot_index = if let Some(&existing) = self.lookup.get(&id) {
+            existing
+        } else if let Some(empty) = self.slots.iter().position(Option::is_none) {
+            empty
+        } else {
+            let victim = self
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, slot)| slot.map_or(0, |s| s.used))
+                .map_or(0, |(idx, _)| idx);
+            if let Some(old) = self.slots[victim] {
+                self.lookup.remove(&old.id);
+            }
+            victim
+        };
+        let rows = u32::try_from(slot_index).expect("thumbnail slot") / THUMB_GRID + 1;
+        let height = rows.next_power_of_two() * THUMB_CELL;
+        let grew = self.texture.height() < height;
+        if grew {
+            let next = texture(
+                device,
+                "Thumbnail atlas",
+                THUMB_ATLAS,
+                height,
+                TextureFormat::Rgba8UnormSrgb,
+                TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+            );
+            if self.texture.width() == THUMB_ATLAS {
+                copy_atlas(device, queue, &self.texture, &next);
+            }
+            self.texture = next;
+        }
+        let resized = if src_w > THUMB_INNER || src_h > THUMB_INNER {
+            let scale = (THUMB_INNER as f32 / src_w as f32).min(THUMB_INNER as f32 / src_h as f32);
+            let dst_w = ((src_w as f32 * scale).round() as u32).clamp(1, THUMB_INNER);
+            let dst_h = ((src_h as f32 * scale).round() as u32).clamp(1, THUMB_INNER);
+            Some(image::imageops::resize(
+                &pixels.rgba,
+                dst_w,
+                dst_h,
+                image::imageops::FilterType::Triangle,
+            ))
+        } else {
+            None
+        };
+        let img = resized.as_ref().unwrap_or(&pixels.rgba);
+        let (w, h) = img.dimensions();
+        let col = (slot_index as u32) % THUMB_GRID;
+        let row = (slot_index as u32) / THUMB_GRID;
+        let ox = col * THUMB_CELL + 1;
+        let oy = row * THUMB_CELL + 1;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: ox, y: oy, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            img.as_raw(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            extent(w, h),
+        );
+        self.slots[slot_index] = Some(ThumbSlot {
+            id,
+            used: self.tick,
+            dims: [w, h],
+        });
+        self.lookup.insert(id, slot_index);
+        grew
+    }
+
+    fn evict(&mut self, id: TextureId) {
+        if let Some(index) = self.lookup.remove(&id) {
+            self.slots[index] = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots = [None; THUMB_SLOTS];
+        self.lookup.clear();
+    }
+
+    fn has(&self, id: TextureId) -> bool {
+        self.lookup.contains_key(&id)
+    }
+
+    fn uv_cover(&mut self, id: TextureId, bounds: Rect) -> Option<[f32; 4]> {
+        let &index = self.lookup.get(&id)?;
+        let slot = self.slots[index].as_mut()?;
+        self.tick = self.tick.wrapping_add(1);
+        slot.used = self.tick;
+        let [iw, ih] = slot.dims;
+        let col = (index as u32) % THUMB_GRID;
+        let row = (index as u32) / THUMB_GRID;
+        let ox = (col * THUMB_CELL + 1) as f32 / THUMB_ATLAS as f32;
+        let atlas_height = self.texture.height() as f32;
+        let oy = (row * THUMB_CELL + 1) as f32 / atlas_height;
+        let sw = iw as f32 / THUMB_ATLAS as f32;
+        let sh = ih as f32 / atlas_height;
+        let aspect_img = iw as f32 / ih.max(1) as f32;
+        let aspect_box = bounds.w.max(1.0) / bounds.h.max(1.0);
+        let wide = aspect_img / aspect_box;
+        if wide > 1.0 {
+            let crop_w = sw / wide;
+            Some([ox + (sw - crop_w) * 0.5, oy, crop_w, sh])
+        } else {
+            let crop_h = sh * wide;
+            Some([ox, oy + (sh - crop_h) * 0.5, sw, crop_h])
+        }
+    }
+}
+
+pub struct Renderer {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    device: Device,
+    queue: Queue,
+    scene_layout: BindGroupLayout,
+    glass_layout: BindGroupLayout,
+    base_rectangle_pipeline: RenderPipeline,
+    surface_pipeline: RenderPipeline,
+    rectangle_pipeline: RenderPipeline,
+    blur_down: RenderPipeline,
+    blur_up: RenderPipeline,
+    edge_blur_pipeline: RenderPipeline,
+    glass_pipeline: RenderPipeline,
+    screen_uniform: Buffer,
+    optics_uniform: Buffer,
+    optics_stride: u32,
+    optics_upload: Vec<u8>,
+    staging: StagingBelt,
+    instances: Buffer,
+    quads: Vec<Quad>,
+    atlas: TextAtlas,
+    glyphs: Texture,
+    artwork: Texture,
+    artwork_dimensions: [u32; 2],
+    has_artwork: bool,
+    wallpaper: Texture,
+    wallpaper_dimensions: [u32; 2],
+    has_wallpaper: bool,
+    thumbs: ThumbnailAtlas,
+    missing_thumbs: Vec<TextureId>,
+    empty: Texture,
+    logo: Texture,
+    sampler: Sampler,
+    targets: Targets,
+    configured: bool,
+}
+
+struct Targets {
+    scene: TextureView,
+    blur: [TextureView; BLUR_STAGES],
+    blur_groups: [BindGroup; BLUR_STAGES],
+    glass_group: BindGroup,
+    scene_group: BindGroup,
+    present_group: BindGroup,
+}
+
+pub struct GraphicsTarget {
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    size: winit::dpi::PhysicalSize<u32>,
+}
+
+pub struct GraphicsInstance(wgpu::Instance);
+
+impl Default for GraphicsInstance {
+    fn default() -> Self {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        #[cfg(target_os = "windows")]
+        {
+            desc.backends = wgpu::Backends::DX12;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        }
+        if let Ok(value) = std::env::var("WGPU_BACKEND") {
+            let requested = wgpu::Backends::from_comma_list(&value);
+            if !requested.is_empty() {
+                desc.backends = requested;
+            }
+        }
+        Self(wgpu::Instance::new(desc))
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        self.device.destroy();
+    }
+}
+
+impl GraphicsInstance {
+    pub fn capture(self, window: &Arc<Window>) -> Result<GraphicsTarget, String> {
+        let Self(instance) = self;
+        let surface = instance
+            .create_surface(Arc::clone(window))
+            .map_err(|e| e.to_string())?;
+        Ok(GraphicsTarget {
+            instance,
+            surface,
+            size: window.inner_size(),
+        })
+    }
+}
+
+impl Renderer {
+    pub fn new(window: Arc<Window>, target: GraphicsTarget) -> Result<Self, String> {
+        use wgpu::VertexStepMode;
+        let atlas = TextAtlas::load()?;
+        let GraphicsTarget {
+            instance,
+            surface,
+            size,
+        } = target;
+        let options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        };
+        let adapter =
+            pollster::block_on(instance.request_adapter(&options)).map_err(|e| e.to_string())?;
+        #[cfg(feature = "memory-profile")]
+        eprintln!("adapter,{:?}", adapter.get_info().backend);
+        let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        limits.max_non_sampler_bindings = 4096;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("Convx graphics"),
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
+            },
+            ..Default::default()
+        }))
+        .map_err(|e| e.to_string())?;
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or("The graphics adapter cannot present to this window")?;
+        if let Some(format) = surface
+            .get_capabilities(&adapter)
+            .formats
+            .iter()
+            .copied()
+            .find(TextureFormat::is_srgb)
+        {
+            config.format = format;
+        }
+        config.desired_maximum_frame_latency = 1;
+
+        let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Scene resources"),
+            entries: &[
+                uniform_layout(0, false, 16, ShaderStages::VERTEX_FRAGMENT),
+                tex_layout(1),
+                tex_layout(2),
+                sampler_layout(3),
+                tex_layout(4),
+                tex_layout(5),
+                tex_layout(6),
+                tex_layout(7),
+            ],
+        });
+        let glass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Glass resources"),
+            entries: &[
+                tex_layout(0),
+                sampler_layout(1),
+                uniform_layout(2, true, 128, ShaderStages::FRAGMENT),
+                tex_layout(3),
+            ],
+        });
+        let scene_shader = shader(&device, "Scene", include_str!("scene.wgsl"));
+        let glass_shader = shader(&device, "Liquid Glass", include_str!("glass.wgsl"));
+        let quad_layout = [VertexBufferLayout {
+            array_stride: size_of::<Quad>() as u64,
+            step_mode: VertexStepMode::Instance,
+            attributes: &QUAD_ATTRIBUTES,
+        }];
+        let base_rectangle_pipeline = pipeline(
+            &device,
+            &scene_layout,
+            &scene_shader,
+            ("rectangle", "ink"),
+            SCENE,
+            Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            &quad_layout,
+        );
+        let surface_pipeline = pipeline(
+            &device,
+            &scene_layout,
+            &scene_shader,
+            ("fullscreen", "present_scene"),
+            config.format,
+            None,
+            &[],
+        );
+        let rectangle_pipeline = pipeline(
+            &device,
+            &scene_layout,
+            &scene_shader,
+            ("rectangle", "ink"),
+            config.format,
+            Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            &quad_layout,
+        );
+        let blur_down = pipeline(
+            &device,
+            &glass_layout,
+            &glass_shader,
+            ("vertex", "down"),
+            SCENE,
+            None,
+            &[],
+        );
+        let blur_up = pipeline(
+            &device,
+            &glass_layout,
+            &glass_shader,
+            ("vertex", "up"),
+            SCENE,
+            None,
+            &[],
+        );
+        let edge_blur_pipeline = pipeline(
+            &device,
+            &glass_layout,
+            &glass_shader,
+            ("vertex", "edge_blur"),
+            config.format,
+            Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            &[],
+        );
+        let glass_pipeline = pipeline(
+            &device,
+            &glass_layout,
+            &glass_shader,
+            ("vertex", "glass"),
+            config.format,
+            Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            &[],
+        );
+
+        let screen_uniform = buffer(&device, "Viewport", 16, BufferUsages::UNIFORM);
+        let alignment = device.limits().min_uniform_buffer_offset_alignment.max(1);
+        let optics_stride = (size_of::<Optics>() as u32).div_ceil(alignment) * alignment;
+        let optics_uniform = buffer(
+            &device,
+            "Material parameters",
+            optics_stride as u64 * (MAX_GLASS + MAX_EDGE_BLURS + 1) as u64,
+            BufferUsages::UNIFORM,
+        );
+        let instances = buffer(
+            &device,
+            "UI instances",
+            (MAX_QUADS * size_of::<Quad>()) as u64,
+            BufferUsages::VERTEX,
+        );
+        let glyphs = texture(
+            &device,
+            "Glyph atlas",
+            ATLAS,
+            256,
+            TextureFormat::R8Unorm,
+            TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        );
+        let artwork = texture(
+            &device,
+            "Empty cover",
+            1,
+            1,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureUsages::COPY_DST,
+        );
+        let wallpaper = texture(
+            &device,
+            "Empty wallpaper",
+            1,
+            1,
+            TextureFormat::Rgba8UnormSrgb,
+            TextureUsages::COPY_DST,
+        );
+        let thumbs = ThumbnailAtlas::new(&device);
+        let empty = texture(
+            &device,
+            "Empty background",
+            1,
+            1,
+            SCENE,
+            TextureUsages::COPY_DST,
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Linear interpolation"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let pixels = crate::app_logo().rgba;
+        let logo = texture(
+            &device,
+            "App logo",
+            pixels.width(),
+            pixels.height(),
+            TextureFormat::Rgba8UnormSrgb,
+            TextureUsages::COPY_DST,
+        );
+        queue.write_texture(
+            logo.as_image_copy(),
+            pixels.as_raw(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pixels.width() * 4),
+                rows_per_image: Some(pixels.height()),
+            },
+            logo.size(),
+        );
+        let assets = TargetAssets {
+            device: &device,
+            scene_layout: &scene_layout,
+            glass_layout: &glass_layout,
+            glyphs: &glyphs,
+            artwork: &artwork,
+            wallpaper: &wallpaper,
+            thumbs: &thumbs.texture,
+            empty: &empty,
+            logo: &logo,
+            sampler: &sampler,
+            screen: &screen_uniform,
+            optics: &optics_uniform,
+        };
+        let targets = Targets::new(&assets, config.width, config.height);
+        let staging = StagingBelt::new(device.clone(), 128 * 1024);
+        Ok(Self {
+            window,
+            surface,
+            config,
+            device,
+            queue,
+            scene_layout,
+            glass_layout,
+            base_rectangle_pipeline,
+            surface_pipeline,
+            rectangle_pipeline,
+            blur_down,
+            blur_up,
+            edge_blur_pipeline,
+            glass_pipeline,
+            screen_uniform,
+            optics_uniform,
+            optics_stride,
+            optics_upload: vec![0; optics_stride as usize * (MAX_GLASS + MAX_EDGE_BLURS + 1)],
+            staging,
+            instances,
+            quads: Vec::with_capacity(4096),
+            atlas,
+            glyphs,
+            artwork,
+            artwork_dimensions: [1, 1],
+            has_artwork: false,
+            wallpaper,
+            wallpaper_dimensions: [1, 1],
+            has_wallpaper: false,
+            thumbs,
+            missing_thumbs: Vec::new(),
+            empty,
+            logo,
+            sampler,
+            targets,
+            configured: false,
+        })
+    }
+
+    fn assets(&self) -> TargetAssets<'_> {
+        TargetAssets {
+            device: &self.device,
+            scene_layout: &self.scene_layout,
+            glass_layout: &self.glass_layout,
+            glyphs: &self.glyphs,
+            artwork: &self.artwork,
+            wallpaper: &self.wallpaper,
+            thumbs: &self.thumbs.texture,
+            empty: &self.empty,
+            logo: &self.logo,
+            sampler: &self.sampler,
+            screen: &self.screen_uniform,
+            optics: &self.optics_uniform,
+        }
+    }
+
+    pub fn scale_factor(&self) -> f32 {
+        self.window.scale_factor() as f32
+    }
+
+    #[cfg(feature = "memory-profile")]
+    pub fn memory_report(&self) -> Option<wgpu::AllocatorReport> {
+        self.device.generate_allocator_report()
+    }
+
+    pub fn set_background_image(&mut self, art: Option<&ArtworkPixels>) {
+        if let Some(art) = art {
+            let dim = art.rgba.dimensions();
+            self.wallpaper = texture(
+                &self.device,
+                "App wallpaper",
+                dim.0,
+                dim.1,
+                TextureFormat::Rgba8UnormSrgb,
+                TextureUsages::COPY_DST,
+            );
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.wallpaper,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                art.rgba.as_raw(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(dim.0 * 4),
+                    rows_per_image: Some(dim.1),
+                },
+                extent(dim.0, dim.1),
+            );
+            self.wallpaper_dimensions = [dim.0, dim.1];
+        } else {
+            self.wallpaper = texture(
+                &self.device,
+                "Empty wallpaper",
+                1,
+                1,
+                TextureFormat::Rgba8UnormSrgb,
+                TextureUsages::COPY_DST,
+            );
+            self.wallpaper_dimensions = [1, 1];
+        }
+        self.has_wallpaper = art.is_some();
+        self.rebind_scene();
+    }
+
+    fn rebind_scene(&mut self) {
+        let assets = self.assets();
+        let scene_group = assets.scene_group(&assets.empty.create_view(&Default::default()));
+        let present_group = assets.scene_group(&self.targets.scene);
+        self.targets.scene_group = scene_group;
+        self.targets.present_group = present_group;
+    }
+
+    pub fn upload_image(&mut self, id: TextureId, pixels: &ArtworkPixels) {
+        if self.thumbs.upload(&self.device, &self.queue, id, pixels) {
+            self.rebind_scene();
+        }
+    }
+
+    pub fn evict_image(&mut self, id: TextureId) {
+        self.thumbs.evict(id);
+    }
+
+    pub fn has_image(&self, id: TextureId) -> bool {
+        self.thumbs.has(id)
+    }
+
+    pub fn missing_images(&self) -> &[TextureId] {
+        &self.missing_thumbs
+    }
+
+    pub fn clear_images(&mut self) {
+        self.thumbs.clear();
+    }
+
+    pub fn artwork(&mut self, art: Option<&ArtworkPixels>) {
+        if let Some(art) = art {
+            let dim = art.rgba.dimensions();
+            self.artwork = texture(
+                &self.device,
+                "Cover",
+                dim.0,
+                dim.1,
+                TextureFormat::Rgba8UnormSrgb,
+                TextureUsages::COPY_DST,
+            );
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.artwork,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                art.rgba.as_raw(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(dim.0 * 4),
+                    rows_per_image: Some(dim.1),
+                },
+                extent(dim.0, dim.1),
+            );
+            self.artwork_dimensions = [dim.0, dim.1];
+        } else {
+            self.artwork = texture(
+                &self.device,
+                "Empty cover",
+                1,
+                1,
+                TextureFormat::Rgba8UnormSrgb,
+                TextureUsages::COPY_DST,
+            );
+            self.artwork_dimensions = [1, 1];
+        }
+        self.has_artwork = art.is_some();
+        self.rebind_scene();
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 || (width == self.config.width && height == self.config.height)
+        {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.reset_surface();
+    }
+
+    fn reset_surface(&mut self) {
+        self.surface.configure(&self.device, &self.config);
+        self.targets = Targets::new(&self.assets(), self.config.width, self.config.height);
+        self.configured = true;
+    }
+
+    pub fn draw(&mut self, scene: &Scene) -> DrawResult {
+        self.missing_thumbs.clear();
+        if !self.configured {
+            self.surface.configure(&self.device, &self.config);
+            self.configured = true;
+        }
+        let surface = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Occluded => return DrawResult::Hidden,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.reset_surface();
+                return DrawResult::Deferred;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => return DrawResult::Deferred,
+            _ => return DrawResult::SurfaceLost,
+        };
+        let width = self.config.width;
+        let height = self.config.height;
+        let scale = self.window.scale_factor() as f32;
+        let screen = [
+            width as f32,
+            height as f32,
+            f32::from(u8::from(self.has_artwork)),
+            scale,
+        ];
+        let mut render = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Convx frame"),
+            });
+        stage_buffer(
+            &mut self.staging,
+            &mut render,
+            &self.screen_uniform,
+            bytemuck::bytes_of(&screen),
+        );
+        let cfg = scene.glass_config;
+        let tap = (0.45 + cfg.blur_radius * 0.95).clamp(0.35, 3.4);
+        let blur_optics = Optics {
+            lighting: [tap, 0.0, 0.0, 0.0],
+            ..Optics::zeroed()
+        };
+        let stride = self.optics_stride as usize;
+        let optics_size = size_of::<Optics>();
+        self.optics_upload[..optics_size].copy_from_slice(bytemuck::bytes_of(&blur_optics));
+        let mut optics_end = optics_size;
+        let mut clips = [None; MAX_GLASS];
+        for (i, glass) in scene.glass.iter().take(MAX_GLASS).enumerate() {
+            let (optics, clip) =
+                glass_params(glass.style, glass.opacity, cfg, scale, width, height);
+            clips[i] = clip;
+            let offset = stride * (i + 1);
+            optics_end = offset + optics_size;
+            self.optics_upload[offset..optics_end].copy_from_slice(bytemuck::bytes_of(&optics));
+        }
+        let mut edge_clips = [None; MAX_EDGE_BLURS];
+        for (i, eb) in scene.edge_blurs.iter().take(MAX_EDGE_BLURS).enumerate() {
+            let [x, y, w, h] = eb.bounds.physical(scale);
+            let left = (x.floor().max(0.0) as u32).min(width);
+            let top = (y.floor().max(0.0) as u32).min(height);
+            let right = ((x + w).ceil().max(0.0) as u32).min(width);
+            let bottom = ((y + h).ceil().max(0.0) as u32).min(height);
+            let clip =
+                (right > left && bottom > top).then(|| [left, top, right - left, bottom - top]);
+            edge_clips[i] = clip;
+            let optics = Optics {
+                source: [0.0, 0.0, width as f32, height as f32],
+                rect: [x, y, w, h],
+                optics: [0.0, 0.0, eb.saturation, 0.0],
+                tint: eb.tint,
+                radii: [0.0; 4],
+                lighting: [0.0; 4],
+                extra: [eb.strength.clamp(0.0, 1.0), 0.0, 0.0, eb.direction],
+                highlight_rgb: [0.0; 4],
+            };
+            let offset = stride * (MAX_GLASS + 1 + i);
+            optics_end = offset + optics_size;
+            self.optics_upload[offset..optics_end].copy_from_slice(bytemuck::bytes_of(&optics));
+        }
+        stage_buffer(
+            &mut self.staging,
+            &mut render,
+            &self.optics_uniform,
+            &self.optics_upload[..optics_end],
+        );
+
+        self.quads.clear();
+        let glyph_height = self.glyphs.height();
+        self.collect_elements(&scene.base_elements, scale);
+        let base_end = self.quads.len() as u32;
+        for glass in scene.glass.iter().take(MAX_GLASS) {
+            if glass.shadow > 0.01 && self.quads.len() < MAX_QUADS {
+                let pad = 16.0;
+                let shadow_rect = Rect::new(
+                    glass.bounds.x - pad,
+                    glass.bounds.y - pad * 0.5 + 6.0,
+                    glass.bounds.w + pad * 2.0,
+                    glass.bounds.h + pad * 2.0,
+                );
+                self.quads.push(Quad {
+                    bounds: shadow_rect.physical(scale),
+                    color: [0.0, 0.0, 0.0, glass.shadow.clamp(0.0, 0.85) * glass.opacity],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    style: [(glass.radius + 4.0) * scale, 7.0, pad * scale, 0.0],
+                    uv_clip: FULL_UV_CLIP,
+                });
+            }
+        }
+        let shadow_end = self.quads.len() as u32;
+        self.collect_elements(&scene.elements, scale);
+        let overlay_end = self.quads.len() as u32;
+        if glyph_height != self.glyphs.height() {
+            self.rebind_scene();
+        }
+
+        if !self.quads.is_empty() {
+            stage_buffer(
+                &mut self.staging,
+                &mut render,
+                &self.instances,
+                bytemuck::cast_slice(&self.quads),
+            );
+        }
+        let bg = wgpu::Color {
+            r: f64::from(scene.background[0]),
+            g: f64::from(scene.background[1]),
+            b: f64::from(scene.background[2]),
+            a: 1.0,
+        };
+        {
+            let mut pass = pass_with_clear(&mut render, &self.targets.scene, bg);
+            if base_end > 0 {
+                pass.set_pipeline(&self.base_rectangle_pipeline);
+                pass.set_bind_group(0, &self.targets.scene_group, &[]);
+                pass.set_vertex_buffer(0, self.instances.slice(..));
+                pass.draw(0..6, 0..base_end);
+            }
+        }
+        if !scene.glass.is_empty() || !scene.edge_blurs.is_empty() {
+            for (i, target) in self.targets.blur.iter().enumerate() {
+                let blur = if i < 3 {
+                    &self.blur_down
+                } else {
+                    &self.blur_up
+                };
+                full_pass(
+                    &mut render,
+                    target,
+                    blur,
+                    &self.targets.blur_groups[i],
+                    &[0],
+                );
+            }
+        }
+        let surface_view = surface.texture.create_view(&Default::default());
+        {
+            let mut pass = pass_with_clear(&mut render, &surface_view, bg);
+            pass.set_pipeline(&self.surface_pipeline);
+            pass.set_bind_group(0, &self.targets.present_group, &[]);
+            pass.draw(0..3, 0..1);
+            if !scene.edge_blurs.is_empty() {
+                pass.set_pipeline(&self.edge_blur_pipeline);
+                for (i, clip) in edge_clips.into_iter().enumerate() {
+                    if let Some([x, y, w, h]) = clip {
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.set_bind_group(
+                            0,
+                            &self.targets.glass_group,
+                            &[self.optics_stride * (MAX_GLASS as u32 + 1 + i as u32)],
+                        );
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+                pass.set_scissor_rect(0, 0, width, height);
+            }
+            if shadow_end > base_end {
+                pass.set_pipeline(&self.rectangle_pipeline);
+                pass.set_bind_group(0, &self.targets.present_group, &[]);
+                pass.set_vertex_buffer(0, self.instances.slice(..));
+                pass.draw(0..6, base_end..shadow_end);
+            }
+            if !scene.glass.is_empty() {
+                pass.set_pipeline(&self.glass_pipeline);
+                for (i, clip) in clips.into_iter().enumerate() {
+                    if let Some([x, y, w, h]) = clip {
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.set_bind_group(
+                            0,
+                            &self.targets.glass_group,
+                            &[self.optics_stride * (i as u32 + 1)],
+                        );
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+                pass.set_scissor_rect(0, 0, width, height);
+            }
+            if overlay_end > shadow_end {
+                pass.set_pipeline(&self.rectangle_pipeline);
+                pass.set_bind_group(0, &self.targets.present_group, &[]);
+                pass.set_vertex_buffer(0, self.instances.slice(..));
+                pass.draw(0..6, shadow_end..overlay_end);
+            }
+        }
+        self.staging.finish();
+        self.queue.submit([render.finish()]);
+        self.staging.recall();
+        self.window.pre_present_notify();
+        surface.present();
+        DrawResult::Presented
+    }
+
+    fn collect_elements(&mut self, elements: &[Element], scale: f32) {
+        for element in elements {
+            if self.quads.len() >= MAX_QUADS {
+                break;
+            }
+            match element {
+                Element::Solid {
+                    bounds,
+                    radius,
+                    ink,
+                } => self.quads.push(Quad {
+                    bounds: bounds.physical(scale),
+                    color: *ink,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    style: [radius * scale, 0.0, 0.0, 0.0],
+                    uv_clip: FULL_UV_CLIP,
+                }),
+                Element::Border {
+                    bounds,
+                    radius,
+                    thickness,
+                    ink,
+                } => self.quads.push(Quad {
+                    bounds: bounds.physical(scale),
+                    color: *ink,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    style: [radius * scale, 5.0, (thickness * scale).max(1.0), 0.0],
+                    uv_clip: FULL_UV_CLIP,
+                }),
+                Element::Shadow {
+                    bounds,
+                    radius,
+                    blur,
+                    alpha,
+                } => {
+                    let expanded = Rect::new(
+                        bounds.x - blur,
+                        bounds.y - blur,
+                        bounds.w + blur * 2.0,
+                        bounds.h + blur * 2.0,
+                    );
+                    self.quads.push(Quad {
+                        bounds: expanded.physical(scale),
+                        color: [0.0, 0.0, 0.0, *alpha],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        style: [radius * scale, 7.0, blur * scale, 0.0],
+                        uv_clip: FULL_UV_CLIP,
+                    });
+                }
+                Element::Logo { bounds, opacity } => self.quads.push(Quad {
+                    bounds: bounds.physical(scale),
+                    color: [1.0, 1.0, 1.0, *opacity],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    style: [7.0 * scale, 10.0, 0.0, 0.0],
+                    uv_clip: FULL_UV_CLIP,
+                }),
+                Element::Artwork {
+                    bounds,
+                    radius,
+                    fallback,
+                    opacity,
+                } => {
+                    if self.has_artwork {
+                        let [w, h] = self.artwork_dimensions;
+                        let wide =
+                            (w as f32 / h.max(1) as f32) / (bounds.w.max(1.0) / bounds.h.max(1.0));
+                        let uv = if wide > 1.0 {
+                            [(1.0 - 1.0 / wide) * 0.5, 0.0, 1.0 / wide, 1.0]
+                        } else {
+                            [0.0, (1.0 - wide) * 0.5, 1.0, wide]
+                        };
+                        self.quads.push(Quad {
+                            bounds: bounds.physical(scale),
+                            color: [1.0, 1.0, 1.0, *opacity],
+                            uv,
+                            style: [radius * scale, 2.0, 0.0, 0.0],
+                            uv_clip: FULL_UV_CLIP,
+                        });
+                    } else if let Some(tex_id) = *fallback
+                        && let Some(uv) = self.thumbs.uv_cover(tex_id, *bounds)
+                    {
+                        self.quads.push(Quad {
+                            bounds: bounds.physical(scale),
+                            color: [1.0, 1.0, 1.0, *opacity],
+                            uv,
+                            style: [radius * scale, 3.0, 0.0, 0.0],
+                            uv_clip: FULL_UV_CLIP,
+                        });
+                    } else {
+                        self.push_placeholder(*bounds, *radius, scale, *opacity);
+                    }
+                }
+                Element::Wallpaper {
+                    bounds,
+                    radius,
+                    opacity,
+                } => {
+                    if self.has_wallpaper {
+                        let [w, h] = self.wallpaper_dimensions;
+                        let wide =
+                            (w as f32 / h.max(1) as f32) / (bounds.w.max(1.0) / bounds.h.max(1.0));
+                        let uv = if wide > 1.0 {
+                            [(1.0 - 1.0 / wide) * 0.5, 0.0, 1.0 / wide, 1.0]
+                        } else {
+                            [0.0, (1.0 - wide) * 0.5, 1.0, wide]
+                        };
+                        self.quads.push(Quad {
+                            bounds: bounds.physical(scale),
+                            color: [1.0, 1.0, 1.0, *opacity],
+                            uv,
+                            style: [radius * scale, 9.0, 0.0, 0.0],
+                            uv_clip: FULL_UV_CLIP,
+                        });
+                    }
+                }
+                Element::WavyBar { bounds, phase, ink } => self.quads.push(Quad {
+                    bounds: bounds.physical(scale),
+                    color: *ink,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    style: [0.0, 8.0, *phase, 3.0 * scale],
+                    uv_clip: FULL_UV_CLIP,
+                }),
+                Element::Image {
+                    bounds,
+                    radius,
+                    id,
+                    opacity,
+                } => {
+                    if let Some(tex_id) = *id {
+                        if let Some(uv) = self.thumbs.uv_cover(tex_id, *bounds) {
+                            self.quads.push(Quad {
+                                bounds: bounds.physical(scale),
+                                color: [1.0, 1.0, 1.0, *opacity],
+                                uv,
+                                style: [radius * scale, 3.0, 0.0, 0.0],
+                                uv_clip: FULL_UV_CLIP,
+                            });
+                        } else {
+                            if self.missing_thumbs.len() < 48
+                                && !self.missing_thumbs.contains(&tex_id)
+                            {
+                                self.missing_thumbs.push(tex_id);
+                            }
+                            self.push_placeholder(*bounds, *radius, scale, *opacity);
+                        }
+                    } else {
+                        self.push_placeholder(*bounds, *radius, scale, *opacity);
+                    }
+                }
+                Element::Icon { bounds, icon, ink } => self.quads.push(Quad {
+                    bounds: bounds.physical(scale),
+                    color: *ink,
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    style: [0.0, 6.0, icon.id(), 0.0],
+                    uv_clip: FULL_UV_CLIP,
+                }),
+                Element::Text {
+                    x,
+                    y,
+                    size,
+                    weight,
+                    align,
+                    width,
+                    ink,
+                    value,
+                    highlight,
+                    blur,
+                } => {
+                    let quads = &mut self.quads;
+                    let blur_px = (*blur * scale).clamp(0.0, 4.5);
+                    self.atlas.layout(
+                        TextStyle {
+                            x: x * scale,
+                            y: y * scale,
+                            size: size * scale,
+                            width: width * scale,
+                            weight: *weight,
+                            align: *align,
+                            no_ellipsis: highlight.is_some(),
+                            value,
+                        },
+                        &mut self.glyphs,
+                        &self.device,
+                        &self.queue,
+                        |bounds, uv, start, bytes| {
+                            if quads.len() >= MAX_QUADS {
+                                return;
+                            }
+                            let progress = highlight.map_or(0.0, |(_, cutoff)| {
+                                ((cutoff - start as f32) / bytes as f32).clamp(0.0, 1.0)
+                            });
+                            let color = if progress >= 1.0 {
+                                highlight.unwrap().0
+                            } else {
+                                *ink
+                            };
+                            let (draw_bounds, draw_uv, uv_clip) = if blur_px > 0.01 {
+                                let pad = (blur_px * 2.5).ceil();
+                                let pad_u = pad / ATLAS as f32;
+                                (
+                                    [
+                                        bounds[0] - pad,
+                                        bounds[1] - pad,
+                                        bounds[2] + pad * 2.0,
+                                        bounds[3] + pad * 2.0,
+                                    ],
+                                    [
+                                        uv[0] - pad_u,
+                                        uv[1] - pad_u,
+                                        uv[2] + pad_u * 2.0,
+                                        uv[3] + pad_u * 2.0,
+                                    ],
+                                    [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
+                                )
+                            } else {
+                                (bounds, uv, [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]])
+                            };
+                            quads.push(Quad {
+                                bounds: draw_bounds,
+                                uv: draw_uv,
+                                color,
+                                style: [0.0, 1.0, 0.0, blur_px],
+                                uv_clip,
+                            });
+                            if let Some((active, _)) = highlight
+                                && progress > 0.0
+                                && progress < 1.0
+                                && quads.len() < MAX_QUADS
+                            {
+                                quads.push(Quad {
+                                    bounds,
+                                    uv,
+                                    color: *active,
+                                    style: [0.0, 4.0, progress, 0.0],
+                                    uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
+                                });
+                            }
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn push_placeholder(&mut self, bounds: Rect, radius: f32, scale: f32, opacity: f32) {
+        let base_color: Color = crate::color(0x181C26, opacity);
+        self.quads.push(Quad {
+            bounds: bounds.physical(scale),
+            color: base_color,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            style: [radius * scale, 0.0, 0.0, 0.0],
+            uv_clip: FULL_UV_CLIP,
+        });
+        if self.quads.len() < MAX_QUADS && bounds.w >= 28.0 && bounds.h >= 28.0 {
+            let icon_s = (bounds.w.min(bounds.h) * 0.34).clamp(14.0, 48.0);
+            let icon_rect = Rect::new(
+                bounds.x + (bounds.w - icon_s) * 0.5,
+                bounds.y + (bounds.h - icon_s) * 0.5,
+                icon_s,
+                icon_s,
+            );
+            self.quads.push(Quad {
+                bounds: icon_rect.physical(scale),
+                color: crate::color(0x4A5368, 0.75 * opacity),
+                uv: [0.0, 0.0, 1.0, 1.0],
+                style: [0.0, 6.0, Icon::MusicNote.id(), 0.0],
+                uv_clip: FULL_UV_CLIP,
+            });
+        }
+    }
+}
+
+fn glass_params(
+    glass: Glass,
+    opacity: f32,
+    cfg: GlassConfig,
+    scale: f32,
+    width: u32,
+    height: u32,
+) -> (Optics, Option<[u32; 4]>) {
+    let [x, y, w, h] = glass.bounds.physical(scale);
+    let r = (glass.radius * scale).min(w * 0.5).min(h * 0.5);
+    let use_side = glass.is_side_panel && cfg.side_panel.enabled;
+    let blur_r = if use_side {
+        cfg.side_panel.blur_radius
+    } else {
+        cfg.blur_radius
+    };
+    let lens_h = if use_side {
+        cfg.side_panel.lens_height
+    } else {
+        cfg.lens_height
+    };
+    let lens_amt = if use_side {
+        cfg.side_panel.lens_amount
+    } else {
+        cfg.refraction
+    };
+    let vib = if use_side {
+        cfg.side_panel.vibrancy
+    } else {
+        cfg.saturation
+    };
+    let surf_op = if use_side {
+        cfg.side_panel.surface_opacity
+    } else {
+        cfg.transparency
+    };
+    let (style_refract, style_blur, style_chroma) = match cfg.style {
+        GlassStyle::Liquid => (1.0, 1.0, 1.0),
+        GlassStyle::Blur => (0.15, 1.25, 0.20),
+        GlassStyle::Transparent => (0.45, 0.12, 0.35),
+    };
+    let chroma_mult = if cfg.chromatic_enabled {
+        cfg.chromatic * style_chroma
+    } else {
+        0.0
+    };
+    let depth_mag = if cfg.depth_effect { 1.0 } else { 0.0 };
+    let tint_alpha = (glass.tint[3] * (0.30 + surf_op * 1.45)).clamp(0.02, 0.92);
+    let blur_mix = ((blur_r / 1.45) * style_blur).clamp(0.0, 1.0);
+    let hl = crate::color(cfg.highlight_color, 1.0);
+    let optics = Optics {
+        source: [0.0, 0.0, width as f32, height as f32],
+        rect: [x + w * 0.5, y + h * 0.5, w * 0.5, h * 0.5],
+        optics: [
+            lens_h * scale,
+            glass.lens * lens_amt * style_refract * scale,
+            (glass.saturation * (vib / 1.50)).clamp(0.6, 2.4),
+            (glass.aberration * chroma_mult).clamp(0.0, 0.28),
+        ],
+        tint: [glass.tint[0], glass.tint[1], glass.tint[2], tint_alpha],
+        radii: [r; 4],
+        lighting: [
+            0.45 + blur_r * 0.95,
+            (glass.rim * cfg.specular * 3.0).clamp(0.0, 1.4),
+            -0.55,
+            -0.83,
+        ],
+        extra: [
+            blur_mix,
+            cfg.rim_thickness * scale,
+            cfg.frost_grain,
+            depth_mag,
+        ],
+        highlight_rgb: [hl[0], hl[1], hl[2], opacity],
+    };
+    let left = (x.floor().max(0.0) as u32).min(width);
+    let top = (y.floor().max(0.0) as u32).min(height);
+    let right = ((x + w).ceil().max(0.0) as u32).min(width);
+    let bottom = ((y + h).ceil().max(0.0) as u32).min(height);
+    (
+        optics,
+        (right > left && bottom > top).then(|| [left, top, right - left, bottom - top]),
+    )
+}
+
+struct TargetAssets<'a> {
+    device: &'a Device,
+    scene_layout: &'a BindGroupLayout,
+    glass_layout: &'a BindGroupLayout,
+    glyphs: &'a Texture,
+    artwork: &'a Texture,
+    wallpaper: &'a Texture,
+    thumbs: &'a Texture,
+    empty: &'a Texture,
+    logo: &'a Texture,
+    sampler: &'a Sampler,
+    screen: &'a Buffer,
+    optics: &'a Buffer,
+}
+
+impl TargetAssets<'_> {
+    fn scene_group(&self, background: &TextureView) -> BindGroup {
+        let glyphs = self.glyphs.create_view(&Default::default());
+        let artwork = self.artwork.create_view(&Default::default());
+        let thumbs = self.thumbs.create_view(&Default::default());
+        let wallpaper = self.wallpaper.create_view(&Default::default());
+        let logo = self.logo.create_view(&Default::default());
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Scene bind group"),
+            layout: self.scene_layout,
+            entries: &[
+                entry(0, self.screen.as_entire_binding()),
+                entry(1, wgpu::BindingResource::TextureView(&glyphs)),
+                entry(2, wgpu::BindingResource::TextureView(&artwork)),
+                entry(3, wgpu::BindingResource::Sampler(self.sampler)),
+                entry(4, wgpu::BindingResource::TextureView(background)),
+                entry(5, wgpu::BindingResource::TextureView(&thumbs)),
+                entry(6, wgpu::BindingResource::TextureView(&wallpaper)),
+                entry(7, wgpu::BindingResource::TextureView(&logo)),
+            ],
+        })
+    }
+
+    fn glass_group(&self, source: &TextureView, sharp: &TextureView) -> BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Glass source"),
+            layout: self.glass_layout,
+            entries: &[
+                entry(0, wgpu::BindingResource::TextureView(source)),
+                entry(1, wgpu::BindingResource::Sampler(self.sampler)),
+                entry(
+                    2,
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: self.optics,
+                        offset: 0,
+                        size: NonZeroU64::new(size_of::<Optics>() as u64),
+                    }),
+                ),
+                entry(3, wgpu::BindingResource::TextureView(sharp)),
+            ],
+        })
+    }
+}
+
+impl Targets {
+    fn new(assets: &TargetAssets<'_>, w: u32, h: u32) -> Self {
+        let view = |label, fraction| {
+            texture(
+                assets.device,
+                label,
+                w.div_ceil(fraction).max(1),
+                h.div_ceil(fraction).max(1),
+                SCENE,
+                TextureUsages::RENDER_ATTACHMENT,
+            )
+            .create_view(&Default::default())
+        };
+        let scene = view("Backdrop scene", 1);
+        let half = view("Kawase half", 2);
+        let quarter = view("Kawase quarter", 4);
+        let eighth = view("Kawase eighth", 8);
+        let blur = [half.clone(), quarter.clone(), eighth, quarter, half];
+        let empty_view = assets.empty.create_view(&Default::default());
+        let blur_groups = [
+            assets.glass_group(&scene, &empty_view),
+            assets.glass_group(&blur[0], &empty_view),
+            assets.glass_group(&blur[1], &empty_view),
+            assets.glass_group(&blur[2], &empty_view),
+            assets.glass_group(&blur[3], &empty_view),
+        ];
+        let glass_group = assets.glass_group(&blur[4], &scene);
+        let scene_group = assets.scene_group(&empty_view);
+        let present_group = assets.scene_group(&scene);
+        Self {
+            scene,
+            blur,
+            blur_groups,
+            glass_group,
+            scene_group,
+            present_group,
+        }
+    }
+}
+
+fn extent(width: u32, height: u32) -> Extent3d {
+    Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
+}
+
+pub(crate) fn texture(
+    device: &Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    usage: TextureUsages,
+) -> Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: extent(width, height),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: usage | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+pub(crate) fn copy_atlas(device: &Device, queue: &Queue, from: &Texture, to: &Texture) {
+    let mut copy = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Grow UI atlas"),
+    });
+    copy.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), from.size());
+    queue.submit([copy.finish()]);
+}
+
+fn buffer(device: &Device, label: &str, size: u64, usage: BufferUsages) -> Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: usage | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn stage_buffer(
+    staging: &mut StagingBelt,
+    encoder: &mut CommandEncoder,
+    buffer: &Buffer,
+    bytes: &[u8],
+) {
+    let size = NonZeroU64::new(bytes.len() as u64).expect("nonempty upload");
+    staging
+        .write_buffer(encoder, buffer, 0, size)
+        .copy_from_slice(bytes);
+}
+
+fn shader(device: &Device, label: &str, code: &'static str) -> ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(code.into()),
+    })
+}
+
+fn pipeline(
+    device: &Device,
+    bindings: &BindGroupLayout,
+    shader: &ShaderModule,
+    names: (&str, &str),
+    format: TextureFormat,
+    blend: Option<BlendState>,
+    buffers: &[VertexBufferLayout<'_>],
+) -> RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(names.1),
+        bind_group_layouts: &[Some(bindings)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(names.1),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(names.0),
+            buffers,
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(names.1),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn entry(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding, resource }
+}
+
+fn tex_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        count: None,
+        ty: BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+    }
+}
+
+fn sampler_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        count: None,
+        ty: BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+    }
+}
+
+fn uniform_layout(
+    binding: u32,
+    dynamic: bool,
+    size: u64,
+    visibility: ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        count: None,
+        ty: BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: NonZeroU64::new(size),
+        },
+    }
+}
+
+fn pass_with_clear<'a>(
+    encoder: &'a mut CommandEncoder,
+    target: &'a TextureView,
+    clear: wgpu::Color,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some("Convx surface"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: LoadOp::Clear(clear),
+                store: StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
+}
+
+fn full_pass(
+    encoder: &mut CommandEncoder,
+    target: &TextureView,
+    pipeline: &RenderPipeline,
+    bind: &BindGroup,
+    offsets: &[u32],
+) {
+    let mut pass = pass_with_clear(encoder, target, wgpu::Color::BLACK);
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind, offsets);
+    pass.draw(0..3, 0..1);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shaders_parse_and_validate() {
+        for source in [include_str!("scene.wgsl"), include_str!("glass.wgsl")] {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|err| panic!("{}", err.emit_to_string(source)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap();
+        }
+    }
+}

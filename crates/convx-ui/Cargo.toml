@@ -1,0 +1,27 @@
+[package]
+name = "convx-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+memory-profile = []
+
+[dependencies]
+bytemuck.workspace = true
+fontdue = "0.9"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+pollster = "0.4"
+serde.workspace = true
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+winit.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+memmap2 = "0.9"
+wgpu = { version = "29.0.3", default-features = false, features = ["dx12", "vulkan", "wgsl"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+wgpu = { version = "29.0.3", default-features = false, features = ["vulkan", "gles", "wgsl"] }
+
+[dev-dependencies]
+naga = { version = "29.0.3", features = ["wgsl-in"] }

@@ -1,2 +1,195 @@
-# YT-Reflect
-Native Rust YouTube Music desktop client for Windows &amp; Linux (zero Electron). Features a wgpu Liquid Glass GPU interface, direct InnerTube streaming, real-time audio engine with 10-band EQ &amp; crossfade, Cinema Lyrics, and local audio playback, with amazing perfomance using on active mode less than 250Mb of Ram as average
+<div align="center">
+  <img src="crates/convx-ui/assets/yt-reflect.webp" alt="Youtube Reflect Logo" width="88" height="88" />
+  <h1>Youtube Reflect</h1>
+  <p><strong>A fast, native desktop YouTube Music player with a Liquid Glass interface, synced lyrics, and built-in 10-band equalizer.</strong></p>
+  <p>Built from the ground up in Rust for Windows and Linux — no Electron, no browser overhead.</p>
+</div>
+
+<p align="center">
+  <img src="docs/screenshots/02_home.png" alt="Youtube Reflect Home" width="100%" />
+</p>
+
+## About the Project
+
+**Youtube Reflect** is a desktop music player designed for people who love YouTube Music but want the speed, fluidity, and polish of a native application.
+
+Instead of wrapping a web page in a heavy browser, Youtube Reflect renders its entire interface directly on your GPU with translucent **Liquid Glass** surfaces, spring-based animations, and responsive layouts that adapt smoothly from compact windows to widescreen monitors. You can stream directly from YouTube Music, sign in with your Google account to sync your playlists and liked songs, or play local audio files from your computer — all in one unified player.
+
+### What You Can Do
+
+- **Smooth Launch Experience**: Opens with a clean centered logo splash screen that fades smoothly into your music feed.
+- **Full YouTube Music Browsing**: Explore Home recommendations, mood filters (`Relax`, `Energize`, `Focus`, `Workout`, and more), Radio mixes, Moods & Genres, and instant live Search.
+- **Immersive Now Playing**: Switch between five customizable player layouts (`Square Artwork`, `Apple Music V2`, `Full Bleed`, `Vinyl Disc`, and `Compact`), enjoy blurred artwork backdrops, and follow along with synced lyrics.
+- **Customizable Liquid Glass Look**: Fine-tune blur radius, refraction, vibrancy, tint opacity, rim thickness, frost grain, and background modes in real time with a live preview.
+- **Built-In Sound Shaping**: Adjust a 10-band equalizer with instant presets (`Flat`, `Bass`, `Vocal`, `Treble`), configure gapless playback or crossfade, and choose your preferred streaming audio quality.
+- **Local Music Support**: Drag and drop local audio files or scan folders directly into your playback queue (FLAC, MP3, AAC, Opus, WAV, ALAC, Vorbis).
+- **Native OS Integration**: Works with system media keys and desktop media overlays on both Windows and Linux.
+
+---
+
+## Interface Showcase
+
+### Launch Animation
+
+Youtube Reflect welcomes you with a minimal centered logo screen that gently scales and fades out into the main interface.
+
+<p align="center">
+  <img src="docs/screenshots/01_splash.png" alt="Startup Logo Splash Animation" width="90%" />
+</p>
+
+### Home, Radio & Explore
+
+Browse personalized shelves, quick mood chips, curated radio stations, and colorful Moods & Genres cards with artwork previews.
+
+<p align="center">
+  <img src="docs/screenshots/03_radio.png" alt="Radio View" width="90%" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/04_explore.png" alt="Explore Moods and Genres" width="90%" />
+</p>
+
+### Your Library & Live Search
+
+Keep your Liked Songs, Downloaded tracks, playlists, and local folders organized in one place, or jump straight into Search to filter by songs, videos, albums, artists, and playlists.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/05_library.png" alt="Your Library" width="100%" />
+      <p align="center"><strong>Your Library</strong></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/06_search.png" alt="Live Search" width="100%" />
+      <p align="center"><strong>Live Search</strong></p>
+    </td>
+  </tr>
+</table>
+
+### Now Playing & Synced Lyrics
+
+Expand the floating bottom dock into a full-screen Now Playing view with blurred album art, live audio format badges, and an integrated Lyrics, Queue, and EQ drawer — or switch into full-screen Cinema Lyrics mode.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/07_now_playing.png" alt="Now Playing View" width="100%" />
+      <p align="center"><strong>Now Playing</strong></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/08_now_playing_lyrics.png" alt="Now Playing with Synced Lyrics" width="100%" />
+      <p align="center"><strong>Synced Lyrics Drawer</strong></p>
+    </td>
+  </tr>
+</table>
+
+### Settings: Liquid Glass, Player & 10-Band Equalizer
+
+Personalize every visual and audio detail from the 5-tab Settings panel, complete with a live Liquid Glass preview bar, Now Playing layout switcher, and real-time 10-band frequency controls.
+
+<p align="center">
+  <img src="docs/screenshots/09_settings_glass.png" alt="Liquid Glass Settings" width="90%" />
+</p>
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/10_settings_player.png" alt="Player and Lyrics Settings" width="100%" />
+      <p align="center"><strong>Player & Lyrics</strong></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/11_settings_equalizer.png" alt="10-Band Equalizer Settings" width="100%" />
+      <p align="center"><strong>10-Band Equalizer</strong></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Controls and Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `1` - `5` | Switch main tabs (Home, Radio, Library, Explore, Search) |
+| `Ctrl+B` | Collapse or expand the left Liquid Glass sidebar |
+| `Ctrl+,` | Open Settings |
+| `Alt+Left` / `Alt+Right` | Navigate backward or forward in history |
+| `Ctrl+L` or `/` | Focus live Search input (`Enter` submits, `Escape` exits) |
+| `Space` | Play or pause |
+| `Left` / `Right` | Seek backward or forward 5 seconds |
+| `Ctrl+Left` / `Ctrl+Right` | Previous or next track |
+| `Up` / `Down` | Volume up or down 5% |
+| `M` | Mute or unmute |
+| `S` | Toggle shuffle |
+| `N` | Toggle full-screen Now Playing view |
+| `Q` / `L` / `E` | Toggle Queue, Synced Lyrics, or Equalizer drawer |
+| `Ctrl+O` / `Ctrl+Shift+O` | Open local audio files or scan a local folder (drag-and-drop also supported) |
+| `Right-click` | Open floating context menu on any track row or card |
+| `Escape` | Close active drawer, exit Now Playing, or navigate back |
+
+---
+
+## Build and Run
+
+Requires **Rust 1.98.1** or newer (Edition 2024).
+
+- **Windows**: MSVC build tools.
+- **Linux**: Native linker, `pkg-config`, ALSA development headers (`libasound2-dev`), and Wayland or X11.
+
+```sh
+cargo run --release
+```
+
+Run tests and linter across the workspace:
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+---
+
+## Technical Details and Architecture
+
+### Workspace Structure
+
+The Cargo workspace is organized into four crates with clear ownership boundaries:
+
+- **`crates/convx-domain`**: Pure domain models and thread-safe YouTube Music InnerTube client (`InnertubeClient`), Google Account authentication (`AuthSession`, `AccountInfo`, RFC 3174 SHA-1 `SAPISIDHASH` headers, `X-Goog-PageId` / `onBehalfOfUser`), complete catalog parsers (Home + mood chips + continuations, Quick Picks, Radio, Explore, Moods and Genres, Charts, Search + continuations, Artist, Album, Playlist, Library, Listening History, Related, Next/Automix), authenticated write actions (`like_video`, `like_playlist`, `subscribe_channel`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist`, `register_playback_history`), direct YouTube `/player` audio stream resolution (`VISIONOS`, `IOS_PRODUCER`, plus `WEB_REMIX`, `IOS`, `ANDROID_VR`, `TVHTML5`, `ANDROID` fallback) with quality selection and two-point range probing, LRCLIB and YouTube Music lyrics resolution, 10-band equalizer presets, and queue repeat logic.
+- **`crates/convx-audio`**: Real-time cross-platform audio engine (WASAPI on Windows, ALSA/PulseAudio/PipeWire on Linux via `cpal`), 512 KiB / 1 MiB HTTP Range chunked streaming (`&range=start-end` with `clen` length fallback) backed by a 32-slab LRU cache (`StreamSource`, `HttpMediaSource`), pure-Rust Opus decoding (`OpusTrackDecoder`) plus Symphonia decoding (AAC, MP4, WebM, FLAC, ALAC, MP3, Vorbis, WAV), dual-deck gapless/crossfade transitions, 10-band biquad equalizer, and live telemetry (`Snapshot::format_badge`).
+- **`crates/convx-ui`**: Hardware-accelerated `wgpu` optical Liquid Glass renderer (`scene.wgsl`, `glass.wgsl`), CPU first-frame bootstrap rasterizer (`bootstrap.rs` with full `TextAlign` support), spring animation system (`spring.rs`), and desktop UI composer (`convx_ui::ui::compose_ui`).
+- **`apps/convx-desktop`**: Native `winit` desktop shell integrating `convx-domain`, `convx-audio`, `convx-ui`, and OS media controls (`souvlaki` SMTC on Windows, MPRIS on Linux):
+  - `src/main.rs`: Event loop, window lifecycle, startup splash trigger, back/forward navigation history, context menus, Add-to-Playlist modal, 1:1 slider drag tracking, smooth spring scrolling, infinite-scroll continuation loading, 403/login-required stream auto-retry, on-demand thumbnail recovery, custom background image loader, and CLI smoke tests.
+  - `src/auth_store.rs`: Secure local persistence for `AuthSession` in `auth.json` (mode `0600` on Unix; never printed or logged).
+  - `src/google_auth.rs`: Embedded Google Sign-In WebView2 popup on Windows (`wry`) with automatic `SAPISID` / `ytcfg` capture and browser fallback on Linux.
+  - `src/clipboard.rs`: Cross-platform clipboard reader (`Get-Clipboard` on Windows, `wl-paste` / `xclip` / `xsel` on Linux) for manual cookie import.
+  - `src/backend.rs`: Non-blocking worker thread pool for InnerTube browsing/search/lyrics/mood-previews/queue/account/library-sync/write-actions plus a high-priority stream resolution worker with client rotation.
+  - `src/artwork.rs`: 8-worker parallel artwork downloader with persistent disk cache (`%LOCALAPPDATA%\Convx\thumbs`), direct thumbnail loading, safe hero upscaling, `i.ytimg.com` fallback, 30-second failure cooldown, and 256-entry LRU cache synchronized with the GPU `Renderer`.
+  - `src/model.rs`: Unified `PlayQueue` (local files and YouTube tracks) and view-model mapping between `convx-domain` and `convx-ui`.
+  - `src/prefs.rs`: Atomic JSON persistence for `GlassConfig`, `AppBackgroundConfig`, `PlayerConfig`, `LyricsConfig`, sidebar state, equalizer gains, crossfade, and local history/likes.
+  - `src/transport.rs`: System media transport adapter (SMTC on Windows, MPRIS D-Bus on Linux).
+  - `src/video_embed.rs`: Optional child WebView2 YouTube video surface on Windows synchronized to the Now Playing `Video` viewport while audio continues through `convx-audio`.
+
+### Technical Highlights
+
+- **Startup Logo Splash & Fade-Out**: `UiAnimState::trigger_startup_splash` runs a 1.25-second launch sequence (`SPLASH_DURATION = 1.25`) rendered on `Layer::Overlay` from the very first `Bootstrap` frame through `wgpu` handoff. The centered `Youtube Reflect` logo and bold wordmark ease in (scale `0.90 -> 1.0`), hold cleanly, and transition out with a smoothstep fade (`0.70s -> 1.25s`, subtle scale `1.0 -> 1.08`) while blocking accidental pointer hits until the UI is revealed.
+- **Layered Liquid Glass Optical Pipeline**: Renders `Layer::Base` offscreen over a configurable background (`Solid`, `ArtworkGlass`, or `CustomImage`), runs a variable-spread 5-stage Dual-Kawase blur pyramid, and composites physical glass surfaces (curved-bevel SDF dome refraction, RGB chromatic aberration, Fresnel catchlights, configurable rim thickness, tint opacity, vibrancy, frost grain, opt-in top/bottom soft edge blur, traveling spring-animated hover lens, and flush left sidebar).
+- **On-Demand GPU Thumbnail & Multi-Script Glyph Atlases**: 4096x4096 (256-slot) thumbnail atlas with GPU-driven missing-slot detection (`ensure_visible`) and frame-budgeted uploads (max 2 uploads / 1.5 ms per frame), paired with a 4096x4096 padded glyph atlas supporting lazy-loaded multi-script fallback fonts and Unicode normalization.
+- **Cinema Lyrics Normalized 2D Gaussian Blur**: Inactive lyric lines expand each glyph quad by `2.5 * sigma`, clamp bilinear sampling inside each glyph's atlas sub-rect (`uv_clip`) to avoid bleed, and apply a normalized 5x5 2D Gaussian filter scaled to physical DPI while keeping the active line sharp.
+- **Responsive Multi-Column Grids & Identity-Based Queues**: Card grids scale column counts dynamically (`adaptive_columns`, up to 10 columns) with window width; `Recently Played` and `Liked Songs` build queues by track ID identity (`track_position`) and stay frozen while browsing.
+- **Optional Video Mode**: Disabled by default (`PlayerConfig::video_enabled = false`) and toggled in `Settings -> Player & Lyrics`.
+
+### CLI Options
+
+- `yt-reflect-desktop` launches directly into live YouTube Music feeds.
+- `yt-reflect-desktop --ephemeral` starts with an in-memory profile without reading or writing `settings.json`.
+- `yt-reflect-desktop --collapsed` starts with the left sidebar collapsed into icon-rail mode.
+- `yt-reflect-desktop --route home|radio|library|explore|search|nowplaying|settings` opens a specific route on startup.
+- `yt-reflect-desktop --settings-tab account|glass|background|player|equalizer` selects a specific Settings sub-tab on startup.
+- `yt-reflect-desktop --search "QUERY"` opens the Search tab and runs a live search on startup.
+- `yt-reflect-desktop --play VIDEO_ID` resolves and streams a YouTube track immediately on startup.
+- `yt-reflect-desktop [FILES...]` adds local audio files and starts playback in Now Playing.
+- `yt-reflect-desktop --inspect FILE` validates local audio decoding and prints sample rate, channels, and codec.
+- `yt-reflect-desktop --audio-smoke FILE` verifies live audio output consumption.
+- `yt-reflect-desktop --transition-smoke FIRST SECOND` verifies dual-deck crossfade handoff timing.
+- `yt-reflect-desktop --window-smoke` verifies bootstrap interactive first frame and WGPU first frame presentation.

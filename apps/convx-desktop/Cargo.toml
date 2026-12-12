@@ -1,0 +1,34 @@
+[package]
+name = "convx-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yt-reflect-desktop"
+path = "src/main.rs"
+
+[features]
+memory-profile = ["convx-ui/memory-profile"]
+
+[dependencies]
+base64 = "0.22"
+convx-audio.workspace = true
+convx-domain.workspace = true
+convx-ui.workspace = true
+getrandom = "0.3"
+open = "5"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rfd = "0.17.2"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+url = "2"
+winit.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1.12"

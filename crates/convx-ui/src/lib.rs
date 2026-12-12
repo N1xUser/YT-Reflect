@@ -1,0 +1,1339 @@
+mod bootstrap;
+mod gpu;
+pub mod spring;
+mod text;
+pub mod ui;
+
+use serde::{Deserialize, Serialize};
+
+pub use bootstrap::Bootstrap;
+pub use gpu::{DrawResult, GraphicsInstance, GraphicsTarget, Renderer};
+pub use spring::{Spring, UiAnimState};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TextureId(pub u64);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassPreset {
+    #[default]
+    Crystal,
+    Frosted,
+    Smoked,
+    UltraClear,
+}
+
+impl GlassPreset {
+    pub const ALL: [Self; 4] = [Self::Crystal, Self::Frosted, Self::Smoked, Self::UltraClear];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Crystal => "Crystal",
+            Self::Frosted => "Frosted",
+            Self::Smoked => "Smoked",
+            Self::UltraClear => "Ultra Clear",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlassStyle {
+    #[default]
+    Liquid,
+    Blur,
+    Transparent,
+}
+
+impl GlassStyle {
+    pub const ALL: [Self; 3] = [Self::Liquid, Self::Blur, Self::Transparent];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Liquid => "Liquid",
+            Self::Blur => "Blur",
+            Self::Transparent => "Transparent",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassParam {
+    BlurRadius,
+    Transparency,
+    Refraction,
+    Chromatic,
+    Specular,
+    RimThickness,
+    Saturation,
+    FrostGrain,
+    LensHeight,
+    PillOpacity,
+    EdgeBlurHeight,
+    EdgeBlurStrength,
+}
+
+impl GlassParam {
+    pub const ALL: [Self; 12] = [
+        Self::BlurRadius,
+        Self::Saturation,
+        Self::LensHeight,
+        Self::Refraction,
+        Self::Chromatic,
+        Self::Transparency,
+        Self::PillOpacity,
+        Self::Specular,
+        Self::RimThickness,
+        Self::FrostGrain,
+        Self::EdgeBlurHeight,
+        Self::EdgeBlurStrength,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BlurRadius => "Blur Radius",
+            Self::Transparency => "Surface Opacity",
+            Self::Refraction => "Lens Refraction Amount",
+            Self::Chromatic => "Chromatic Aberration",
+            Self::Specular => "Highlight Opacity",
+            Self::RimThickness => "Rim Thickness",
+            Self::Saturation => "Vibrancy",
+            Self::FrostGrain => "Surface Frost Grain",
+            Self::LensHeight => "Lens Refraction Height",
+            Self::PillOpacity => "Selection Pill Opacity",
+            Self::EdgeBlurHeight => "Edge Soft Blur Height",
+            Self::EdgeBlurStrength => "Edge Soft Blur Strength",
+        }
+    }
+
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            Self::BlurRadius => (0.0, 3.0),
+            Self::Transparency => (0.0, 1.0),
+            Self::Refraction => (0.0, 2.5),
+            Self::Chromatic => (0.0, 2.5),
+            Self::Specular => (0.0, 1.0),
+            Self::RimThickness => (0.4, 2.6),
+            Self::Saturation => (0.8, 2.2),
+            Self::FrostGrain => (0.0, 1.5),
+            Self::LensHeight => (6.0, 38.0),
+            Self::PillOpacity => (0.0, 0.8),
+            Self::EdgeBlurHeight => (24.0, 140.0),
+            Self::EdgeBlurStrength => (0.0, 1.0),
+        }
+    }
+
+    pub fn from_fraction(self, fraction: f32) -> f32 {
+        let (lo, hi) = self.range();
+        lo + (hi - lo) * fraction.clamp(0.0, 1.0)
+    }
+
+    pub fn to_fraction(self, value: f32) -> f32 {
+        let (lo, hi) = self.range();
+        ((value - lo) / (hi - lo).max(1e-5)).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassToggle {
+    ChromaticEnabled,
+    DepthEffect,
+    AdaptiveContrast,
+    GlassMiniPlayer,
+    GlassNavBar,
+    GlassSidePanel,
+    SidePanelOverride,
+    EdgeBlurTop,
+    EdgeBlurBottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassColorSlot {
+    SurfaceTint,
+    SelectionPill,
+    Highlight,
+    SidePanelTint,
+    SidePanelText,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidePanelParam {
+    Vibrancy,
+    BlurRadius,
+    LensHeight,
+    LensAmount,
+    SurfaceOpacity,
+}
+
+impl SidePanelParam {
+    pub const ALL: [Self; 5] = [
+        Self::Vibrancy,
+        Self::BlurRadius,
+        Self::LensHeight,
+        Self::LensAmount,
+        Self::SurfaceOpacity,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vibrancy => "Side Panel Vibrancy",
+            Self::BlurRadius => "Side Panel Blur Radius",
+            Self::LensHeight => "Side Panel Lens Height",
+            Self::LensAmount => "Side Panel Lens Amount",
+            Self::SurfaceOpacity => "Side Panel Surface Opacity",
+        }
+    }
+
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            Self::Vibrancy => (0.8, 2.2),
+            Self::BlurRadius => (0.0, 3.0),
+            Self::LensHeight => (6.0, 38.0),
+            Self::LensAmount => (0.0, 2.5),
+            Self::SurfaceOpacity => (0.0, 1.0),
+        }
+    }
+
+    pub fn from_fraction(self, fraction: f32) -> f32 {
+        let (lo, hi) = self.range();
+        lo + (hi - lo) * fraction.clamp(0.0, 1.0)
+    }
+
+    pub fn to_fraction(self, value: f32) -> f32 {
+        let (lo, hi) = self.range();
+        ((value - lo) / (hi - lo).max(1e-5)).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidePanelGlassConfig {
+    pub enabled: bool,
+    pub vibrancy: f32,
+    pub blur_radius: f32,
+    pub lens_height: f32,
+    pub lens_amount: f32,
+    pub surface_tint: u32,
+    pub surface_opacity: f32,
+    pub text_color: u32,
+}
+
+impl Default for SidePanelGlassConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            vibrancy: 1.45,
+            blur_radius: 1.2,
+            lens_height: 18.0,
+            lens_amount: 1.0,
+            surface_tint: 0x0B0D12,
+            surface_opacity: 0.42,
+            text_color: 0xF4F6FA,
+        }
+    }
+}
+
+impl SidePanelGlassConfig {
+    pub fn get(&self, param: SidePanelParam) -> f32 {
+        match param {
+            SidePanelParam::Vibrancy => self.vibrancy,
+            SidePanelParam::BlurRadius => self.blur_radius,
+            SidePanelParam::LensHeight => self.lens_height,
+            SidePanelParam::LensAmount => self.lens_amount,
+            SidePanelParam::SurfaceOpacity => self.surface_opacity,
+        }
+    }
+
+    pub fn apply_param(&mut self, param: SidePanelParam, value: f32) {
+        let (lo, hi) = param.range();
+        let clamped = value.clamp(lo, hi);
+        match param {
+            SidePanelParam::Vibrancy => self.vibrancy = clamped,
+            SidePanelParam::BlurRadius => self.blur_radius = clamped,
+            SidePanelParam::LensHeight => self.lens_height = clamped,
+            SidePanelParam::LensAmount => self.lens_amount = clamped,
+            SidePanelParam::SurfaceOpacity => self.surface_opacity = clamped,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlassConfig {
+    pub preset: GlassPreset,
+    pub style: GlassStyle,
+    pub blur_radius: f32,
+    pub transparency: f32,
+    pub refraction: f32,
+    pub chromatic: f32,
+    pub chromatic_enabled: bool,
+    pub depth_effect: bool,
+    pub specular: f32,
+    pub rim_thickness: f32,
+    pub saturation: f32,
+    pub frost_grain: f32,
+    pub lens_height: f32,
+    pub surface_tint: u32,
+    pub pill_color: u32,
+    pub pill_opacity: f32,
+    pub highlight_color: u32,
+    pub adaptive_contrast: bool,
+    pub glass_mini_player: bool,
+    pub glass_nav_bar: bool,
+    pub glass_side_panel: bool,
+    pub side_panel: SidePanelGlassConfig,
+    pub edge_blur_top: bool,
+    pub edge_blur_bottom: bool,
+    pub edge_blur_height: f32,
+    pub edge_blur_strength: f32,
+}
+
+impl Default for GlassConfig {
+    fn default() -> Self {
+        Self::from_preset(GlassPreset::Crystal)
+    }
+}
+
+impl GlassConfig {
+    pub fn from_preset(preset: GlassPreset) -> Self {
+        match preset {
+            GlassPreset::Crystal => Self {
+                preset,
+                style: GlassStyle::Liquid,
+                blur_radius: 0.90,
+                transparency: 0.24,
+                refraction: 1.35,
+                chromatic: 1.25,
+                chromatic_enabled: true,
+                depth_effect: true,
+                specular: 0.20,
+                rim_thickness: 1.05,
+                saturation: 1.50,
+                frost_grain: 0.20,
+                lens_height: 20.0,
+                surface_tint: 0x0C0E14,
+                pill_color: 0xFFFFFF,
+                pill_opacity: 0.14,
+                highlight_color: 0xC8D6F0,
+                adaptive_contrast: true,
+                glass_mini_player: true,
+                glass_nav_bar: true,
+                glass_side_panel: true,
+                side_panel: SidePanelGlassConfig::default(),
+                edge_blur_top: false,
+                edge_blur_bottom: false,
+                edge_blur_height: 64.0,
+                edge_blur_strength: 0.65,
+            },
+            GlassPreset::Frosted => Self {
+                preset,
+                style: GlassStyle::Blur,
+                blur_radius: 2.10,
+                transparency: 0.42,
+                refraction: 0.90,
+                chromatic: 0.65,
+                chromatic_enabled: true,
+                depth_effect: true,
+                specular: 0.18,
+                rim_thickness: 1.0,
+                saturation: 1.40,
+                frost_grain: 0.55,
+                lens_height: 18.0,
+                surface_tint: 0x10131C,
+                pill_color: 0xFFFFFF,
+                pill_opacity: 0.16,
+                highlight_color: 0xB8C6E0,
+                adaptive_contrast: true,
+                glass_mini_player: true,
+                glass_nav_bar: true,
+                glass_side_panel: true,
+                side_panel: SidePanelGlassConfig::default(),
+                edge_blur_top: false,
+                edge_blur_bottom: false,
+                edge_blur_height: 72.0,
+                edge_blur_strength: 0.70,
+            },
+            GlassPreset::Smoked => Self {
+                preset,
+                style: GlassStyle::Liquid,
+                blur_radius: 1.45,
+                transparency: 0.58,
+                refraction: 0.85,
+                chromatic: 0.50,
+                chromatic_enabled: true,
+                depth_effect: false,
+                specular: 0.14,
+                rim_thickness: 0.90,
+                saturation: 1.20,
+                frost_grain: 0.35,
+                lens_height: 16.0,
+                surface_tint: 0x07080C,
+                pill_color: 0xFFFFFF,
+                pill_opacity: 0.12,
+                highlight_color: 0x8C96AD,
+                adaptive_contrast: true,
+                glass_mini_player: true,
+                glass_nav_bar: true,
+                glass_side_panel: true,
+                side_panel: SidePanelGlassConfig::default(),
+                edge_blur_top: false,
+                edge_blur_bottom: false,
+                edge_blur_height: 64.0,
+                edge_blur_strength: 0.65,
+            },
+            GlassPreset::UltraClear => Self {
+                preset,
+                style: GlassStyle::Liquid,
+                blur_radius: 0.25,
+                transparency: 0.12,
+                refraction: 1.85,
+                chromatic: 1.75,
+                chromatic_enabled: true,
+                depth_effect: true,
+                specular: 0.28,
+                rim_thickness: 1.15,
+                saturation: 1.65,
+                frost_grain: 0.10,
+                lens_height: 24.0,
+                surface_tint: 0x090B10,
+                pill_color: 0xFFFFFF,
+                pill_opacity: 0.12,
+                highlight_color: 0xDCE6FA,
+                adaptive_contrast: true,
+                glass_mini_player: true,
+                glass_nav_bar: true,
+                glass_side_panel: true,
+                side_panel: SidePanelGlassConfig::default(),
+                edge_blur_top: false,
+                edge_blur_bottom: false,
+                edge_blur_height: 56.0,
+                edge_blur_strength: 0.60,
+            },
+        }
+    }
+
+    pub fn get(&self, param: GlassParam) -> f32 {
+        match param {
+            GlassParam::BlurRadius => self.blur_radius,
+            GlassParam::Transparency => self.transparency,
+            GlassParam::Refraction => self.refraction,
+            GlassParam::Chromatic => self.chromatic,
+            GlassParam::Specular => self.specular,
+            GlassParam::RimThickness => self.rim_thickness,
+            GlassParam::Saturation => self.saturation,
+            GlassParam::FrostGrain => self.frost_grain,
+            GlassParam::LensHeight => self.lens_height,
+            GlassParam::PillOpacity => self.pill_opacity,
+            GlassParam::EdgeBlurHeight => self.edge_blur_height,
+            GlassParam::EdgeBlurStrength => self.edge_blur_strength,
+        }
+    }
+
+    pub fn apply_param(&mut self, param: GlassParam, value: f32) {
+        let (lo, hi) = param.range();
+        let clamped = value.clamp(lo, hi);
+        match param {
+            GlassParam::BlurRadius => self.blur_radius = clamped,
+            GlassParam::Transparency => self.transparency = clamped,
+            GlassParam::Refraction => self.refraction = clamped,
+            GlassParam::Chromatic => self.chromatic = clamped,
+            GlassParam::Specular => self.specular = clamped,
+            GlassParam::RimThickness => self.rim_thickness = clamped,
+            GlassParam::Saturation => self.saturation = clamped,
+            GlassParam::FrostGrain => self.frost_grain = clamped,
+            GlassParam::LensHeight => self.lens_height = clamped,
+            GlassParam::PillOpacity => self.pill_opacity = clamped,
+            GlassParam::EdgeBlurHeight => self.edge_blur_height = clamped,
+            GlassParam::EdgeBlurStrength => self.edge_blur_strength = clamped,
+        }
+    }
+
+    pub fn apply_toggle(&mut self, toggle: GlassToggle) {
+        match toggle {
+            GlassToggle::ChromaticEnabled => self.chromatic_enabled = !self.chromatic_enabled,
+            GlassToggle::DepthEffect => self.depth_effect = !self.depth_effect,
+            GlassToggle::AdaptiveContrast => self.adaptive_contrast = !self.adaptive_contrast,
+            GlassToggle::GlassMiniPlayer => self.glass_mini_player = !self.glass_mini_player,
+            GlassToggle::GlassNavBar => self.glass_nav_bar = !self.glass_nav_bar,
+            GlassToggle::GlassSidePanel => self.glass_side_panel = !self.glass_side_panel,
+            GlassToggle::SidePanelOverride => self.side_panel.enabled = !self.side_panel.enabled,
+            GlassToggle::EdgeBlurTop => self.edge_blur_top = !self.edge_blur_top,
+            GlassToggle::EdgeBlurBottom => self.edge_blur_bottom = !self.edge_blur_bottom,
+        }
+    }
+
+    pub fn apply_color(&mut self, slot: GlassColorSlot, hex: u32) {
+        match slot {
+            GlassColorSlot::SurfaceTint => self.surface_tint = hex,
+            GlassColorSlot::SelectionPill => self.pill_color = hex,
+            GlassColorSlot::Highlight => self.highlight_color = hex,
+            GlassColorSlot::SidePanelTint => self.side_panel.surface_tint = hex,
+            GlassColorSlot::SidePanelText => self.side_panel.text_color = hex,
+        }
+    }
+
+    pub fn param_normalized(&self, param: GlassParam) -> f32 {
+        param.to_fraction(self.get(param))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppBackgroundMode {
+    #[default]
+    Solid,
+    ArtworkGlass,
+    CustomImage,
+}
+
+impl AppBackgroundMode {
+    pub const ALL: [Self; 3] = [Self::Solid, Self::ArtworkGlass, Self::CustomImage];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid Obsidian",
+            Self::ArtworkGlass => "Artwork Backdrop",
+            Self::CustomImage => "Custom Image",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppBackgroundConfig {
+    pub mode: AppBackgroundMode,
+    pub blur: f32,
+    pub dim: f32,
+}
+
+impl Default for AppBackgroundConfig {
+    fn default() -> Self {
+        Self {
+            mode: AppBackgroundMode::Solid,
+            blur: 0.35,
+            dim: 0.62,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayerLayout {
+    #[default]
+    Squared,
+    AppleMusicV2,
+    Hero,
+    Vinyl,
+    Compact,
+}
+
+impl PlayerLayout {
+    pub const ALL: [Self; 5] = [
+        Self::Squared,
+        Self::AppleMusicV2,
+        Self::Hero,
+        Self::Vinyl,
+        Self::Compact,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Squared => "Square Artwork",
+            Self::AppleMusicV2 => "Apple Music V2",
+            Self::Hero => "Full Bleed",
+            Self::Vinyl => "Vinyl Disc",
+            Self::Compact => "Compact",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SliderStyle {
+    #[default]
+    Default,
+    Wavy,
+    Slim,
+}
+
+impl SliderStyle {
+    pub const ALL: [Self; 3] = [Self::Default, Self::Wavy, Self::Slim];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Wavy => "Wavy",
+            Self::Slim => "Slim",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioQualityPref {
+    #[default]
+    Auto,
+    High,
+    Medium,
+    Low,
+}
+
+impl AudioQualityPref {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::High, Self::Medium, Self::Low];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::High => "High",
+            Self::Medium => "Medium",
+            Self::Low => "Low",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Auto => "Best available",
+            Self::High => "Highest bitrate Opus/AAC",
+            Self::Medium => "Balanced ~128 kbps",
+            Self::Low => "Data saver ~64 kbps",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerToggle {
+    Video,
+    FullBleed,
+    GlassBackground,
+    ArtworkShadow,
+    ShowNextTrack,
+    ShowVolumeBar,
+    WavySeekBar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerConfig {
+    pub video_enabled: bool,
+    pub layout: PlayerLayout,
+    pub slider_style: SliderStyle,
+    pub full_bleed: bool,
+    pub glass_background: bool,
+    pub artwork_shadow: bool,
+    pub show_next_track: bool,
+    pub show_volume_bar: bool,
+    pub wavy_seek_bar: bool,
+}
+
+impl Default for PlayerConfig {
+    fn default() -> Self {
+        Self {
+            video_enabled: false,
+            layout: PlayerLayout::Squared,
+            slider_style: SliderStyle::Default,
+            full_bleed: false,
+            glass_background: true,
+            artwork_shadow: true,
+            show_next_track: true,
+            show_volume_bar: true,
+            wavy_seek_bar: false,
+        }
+    }
+}
+
+impl PlayerConfig {
+    pub fn set_layout(&mut self, layout: PlayerLayout) {
+        self.layout = layout;
+        self.full_bleed = layout == PlayerLayout::Hero;
+    }
+
+    pub fn set_slider_style(&mut self, style: SliderStyle) {
+        self.slider_style = style;
+        self.wavy_seek_bar = style == SliderStyle::Wavy;
+    }
+
+    pub fn apply_toggle(&mut self, toggle: PlayerToggle) {
+        match toggle {
+            PlayerToggle::Video => self.video_enabled = !self.video_enabled,
+            PlayerToggle::FullBleed => {
+                self.full_bleed = !self.full_bleed;
+                self.layout = if self.full_bleed {
+                    PlayerLayout::Hero
+                } else {
+                    PlayerLayout::Squared
+                };
+            }
+            PlayerToggle::GlassBackground => self.glass_background = !self.glass_background,
+            PlayerToggle::ArtworkShadow => self.artwork_shadow = !self.artwork_shadow,
+            PlayerToggle::ShowNextTrack => self.show_next_track = !self.show_next_track,
+            PlayerToggle::ShowVolumeBar => self.show_volume_bar = !self.show_volume_bar,
+            PlayerToggle::WavySeekBar => {
+                self.wavy_seek_bar = !self.wavy_seek_bar;
+                self.slider_style = if self.wavy_seek_bar {
+                    SliderStyle::Wavy
+                } else {
+                    SliderStyle::Default
+                };
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LyricsFont {
+    #[default]
+    Default,
+    Rounded,
+    Serif,
+    Mono,
+}
+
+impl LyricsFont {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Rounded, Self::Serif, Self::Mono];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Rounded => "Rounded",
+            Self::Serif => "Serif",
+            Self::Mono => "Mono",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsConfig {
+    pub font: LyricsFont,
+    pub text_size: f32,
+    pub glow: bool,
+}
+
+impl Default for LyricsConfig {
+    fn default() -> Self {
+        Self {
+            font: LyricsFont::Default,
+            text_size: 20.0,
+            glow: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    Account,
+    #[default]
+    LiquidGlass,
+    Background,
+    PlayerLyrics,
+    Equalizer,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::Account,
+        Self::LiquidGlass,
+        Self::Background,
+        Self::PlayerLyrics,
+        Self::Equalizer,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Account => "Account",
+            Self::LiquidGlass => "Liquid Glass",
+            Self::Background => "Background",
+            Self::PlayerLyrics => "Player & Lyrics",
+            Self::Equalizer => "Equalizer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    pub fn inset(self, amount: f32) -> Self {
+        Self {
+            x: self.x + amount,
+            y: self.y + amount,
+            w: (self.w - amount * 2.0).max(0.0),
+            h: (self.h - amount * 2.0).max(0.0),
+        }
+    }
+
+    pub(crate) fn physical(self, scale: f32) -> [f32; 4] {
+        [
+            self.x * scale,
+            self.y * scale,
+            self.w * scale,
+            self.h * scale,
+        ]
+    }
+}
+
+pub type Color = [f32; 4];
+
+pub fn color(hex: u32, alpha: f32) -> Color {
+    let linear = |channel: u32| {
+        let value = (channel & 255) as f32 / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    [linear(hex >> 16), linear(hex >> 8), linear(hex), alpha]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layer {
+    Base,
+    #[default]
+    Overlay,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextWeight {
+    #[default]
+    Bold,
+    Regular,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Icon {
+    Home = 1,
+    Radio = 2,
+    Library = 3,
+    Explore = 4,
+    Search = 5,
+    Play = 6,
+    Pause = 7,
+    Previous = 8,
+    Next = 9,
+    Heart = 10,
+    HeartFilled = 11,
+    Star = 12,
+    StarFilled = 13,
+    More = 14,
+    Back = 15,
+    ChevronRight = 16,
+    Share = 17,
+    Info = 18,
+    VolumeMute = 19,
+    VolumeLow = 20,
+    VolumeHigh = 21,
+    Lyrics = 22,
+    Queue = 23,
+    Output = 24,
+    Timer = 25,
+    Repeat = 26,
+    RepeatOne = 27,
+    Equalizer = 28,
+    MusicNote = 29,
+    Close = 30,
+    Folder = 31,
+    Plus = 32,
+    Sidebar = 33,
+    Shuffle = 34,
+    Mic = 35,
+    Refresh = 36,
+    Users = 37,
+    Settings = 38,
+    Download = 39,
+    Sparkles = 40,
+    Cloud = 41,
+    Trash = 42,
+    Expand = 43,
+    User = 44,
+}
+
+impl Icon {
+    pub(crate) fn id(self) -> f32 {
+        self as u32 as f32
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Glass {
+    pub bounds: Rect,
+    pub radius: f32,
+    pub tint: Color,
+    pub lens: f32,
+    pub rim: f32,
+    pub saturation: f32,
+    pub aberration: f32,
+    pub shadow: f32,
+    pub is_side_panel: bool,
+}
+
+impl Glass {
+    pub fn new(bounds: Rect, radius: f32, tint: Color, lens: f32) -> Self {
+        Self {
+            bounds,
+            radius,
+            tint,
+            lens,
+            rim: 0.20,
+            saturation: 1.50,
+            aberration: 0.055,
+            shadow: 0.28,
+            is_side_panel: false,
+        }
+    }
+}
+
+pub(crate) enum Element {
+    Logo {
+        bounds: Rect,
+        opacity: f32,
+    },
+    Solid {
+        bounds: Rect,
+        radius: f32,
+        ink: Color,
+    },
+    Border {
+        bounds: Rect,
+        radius: f32,
+        thickness: f32,
+        ink: Color,
+    },
+    Shadow {
+        bounds: Rect,
+        radius: f32,
+        blur: f32,
+        alpha: f32,
+    },
+    Artwork {
+        bounds: Rect,
+        radius: f32,
+        fallback: Option<TextureId>,
+        opacity: f32,
+    },
+    Wallpaper {
+        bounds: Rect,
+        radius: f32,
+        opacity: f32,
+    },
+    Image {
+        bounds: Rect,
+        radius: f32,
+        id: Option<TextureId>,
+        opacity: f32,
+    },
+    Icon {
+        bounds: Rect,
+        icon: Icon,
+        ink: Color,
+    },
+    WavyBar {
+        bounds: Rect,
+        phase: f32,
+        ink: Color,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        size: f32,
+        weight: TextWeight,
+        align: TextAlign,
+        ink: Color,
+        value: String,
+        width: f32,
+        highlight: Option<(Color, f32)>,
+        blur: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeBlur {
+    pub bounds: Rect,
+    pub direction: f32,
+    pub strength: f32,
+    pub saturation: f32,
+    pub tint: Color,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SceneGlass {
+    pub(crate) style: Glass,
+    pub(crate) opacity: f32,
+}
+
+impl std::ops::Deref for SceneGlass {
+    type Target = Glass;
+
+    fn deref(&self) -> &Glass {
+        &self.style
+    }
+}
+
+pub const APP_NAME: &str = "Youtube Reflect";
+
+pub fn app_logo() -> ArtworkPixels {
+    ArtworkPixels::decode_with_max(include_bytes!("../assets/yt-reflect.webp"), 96)
+        .expect("valid app logo")
+}
+
+pub struct Scene {
+    pub(crate) background: Color,
+    pub(crate) glass_config: GlassConfig,
+    pub(crate) base_elements: Vec<Element>,
+    pub(crate) edge_blurs: Vec<EdgeBlur>,
+    pub(crate) glass: Vec<SceneGlass>,
+    pub(crate) elements: Vec<Element>,
+    layer: Layer,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            background: color(0x040507, 1.0),
+            glass_config: GlassConfig::default(),
+            base_elements: Vec::new(),
+            edge_blurs: Vec::new(),
+            glass: Vec::new(),
+            elements: Vec::new(),
+            layer: Layer::Overlay,
+        }
+    }
+}
+
+impl Scene {
+    pub fn image_ids(&self) -> impl Iterator<Item = TextureId> + '_ {
+        self.base_elements
+            .iter()
+            .chain(&self.elements)
+            .filter_map(|element| match element {
+                Element::Artwork { fallback, .. } => *fallback,
+                Element::Image { id, .. } => *id,
+                _ => None,
+            })
+    }
+
+    pub fn reset(&mut self) {
+        self.background = color(0x040507, 1.0);
+        self.glass_config = GlassConfig::default();
+        self.base_elements.clear();
+        self.edge_blurs.clear();
+        self.glass.clear();
+        self.elements.clear();
+        self.layer = Layer::Overlay;
+    }
+
+    pub fn edge_blur(&mut self, bounds: Rect, direction: f32, strength: f32) {
+        self.edge_blurs.push(EdgeBlur {
+            bounds,
+            direction,
+            strength,
+            saturation: 1.15,
+            tint: [0.0, 0.0, 0.0, 0.0],
+        });
+    }
+
+    pub fn backdrop_blur(&mut self, bounds: Rect, strength: f32, saturation: f32, tint: Color) {
+        self.edge_blurs.push(EdgeBlur {
+            bounds,
+            direction: 0.0,
+            strength,
+            saturation,
+            tint,
+        });
+    }
+
+    pub fn set_background(&mut self, bg: Color) {
+        self.background = bg;
+    }
+
+    pub fn set_glass_config(&mut self, cfg: GlassConfig) {
+        self.glass_config = cfg;
+    }
+
+    pub fn glass_config(&self) -> GlassConfig {
+        self.glass_config
+    }
+
+    pub fn set_layer(&mut self, layer: Layer) {
+        self.layer = layer;
+    }
+
+    pub fn layer(&self) -> Layer {
+        self.layer
+    }
+
+    fn target_vec(&mut self) -> &mut Vec<Element> {
+        match self.layer {
+            Layer::Base => &mut self.base_elements,
+            Layer::Overlay => &mut self.elements,
+        }
+    }
+
+    pub fn glass(&mut self, bounds: Rect, radius: f32, tint: Color, lens: f32) {
+        self.glass_styled(Glass::new(bounds, radius, tint, lens));
+    }
+
+    pub fn glass_styled(&mut self, style: Glass) {
+        self.glass.push(SceneGlass {
+            style,
+            opacity: 1.0,
+        });
+    }
+
+    pub(crate) fn with_opacity<T>(
+        &mut self,
+        opacity: f32,
+        compose: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let base = self.base_elements.len();
+        let overlay = self.elements.len();
+        let glass = self.glass.len();
+        let result = compose(self);
+        if opacity < 1.0 {
+            for element in self.base_elements[base..]
+                .iter_mut()
+                .chain(&mut self.elements[overlay..])
+            {
+                match element {
+                    Element::Solid { ink, .. }
+                    | Element::Border { ink, .. }
+                    | Element::WavyBar { ink, .. }
+                    | Element::Icon { ink, .. } => ink[3] *= opacity,
+                    Element::Image { opacity: alpha, .. }
+                    | Element::Artwork { opacity: alpha, .. }
+                    | Element::Wallpaper { opacity: alpha, .. }
+                    | Element::Logo { opacity: alpha, .. }
+                    | Element::Shadow { alpha, .. } => *alpha *= opacity,
+                    Element::Text { ink, highlight, .. } => {
+                        ink[3] *= opacity;
+                        if let Some((ink, _)) = highlight {
+                            ink[3] *= opacity;
+                        }
+                    }
+                }
+            }
+            for glass in &mut self.glass[glass..] {
+                glass.opacity *= opacity;
+            }
+        }
+        result
+    }
+
+    pub(crate) fn logo(&mut self, bounds: Rect) {
+        self.target_vec().push(Element::Logo {
+            bounds,
+            opacity: 1.0,
+        });
+    }
+
+    pub fn solid(&mut self, bounds: Rect, radius: f32, ink: Color) {
+        self.target_vec().push(Element::Solid {
+            bounds,
+            radius,
+            ink,
+        });
+    }
+
+    pub fn border(&mut self, bounds: Rect, radius: f32, thickness: f32, ink: Color) {
+        self.target_vec().push(Element::Border {
+            bounds,
+            radius,
+            thickness,
+            ink,
+        });
+    }
+
+    pub fn shadow(&mut self, bounds: Rect, radius: f32, blur: f32, alpha: f32) {
+        self.target_vec().push(Element::Shadow {
+            bounds,
+            radius,
+            blur,
+            alpha,
+        });
+    }
+
+    pub fn artwork(&mut self, bounds: Rect, radius: f32) {
+        self.target_vec().push(Element::Artwork {
+            bounds,
+            radius,
+            fallback: None,
+            opacity: 1.0,
+        });
+    }
+
+    pub fn artwork_or_image(&mut self, bounds: Rect, radius: f32, fallback: Option<TextureId>) {
+        self.target_vec().push(Element::Artwork {
+            bounds,
+            radius,
+            fallback,
+            opacity: 1.0,
+        });
+    }
+
+    pub fn wallpaper(&mut self, bounds: Rect, radius: f32) {
+        self.target_vec().push(Element::Wallpaper {
+            bounds,
+            radius,
+            opacity: 1.0,
+        });
+    }
+
+    pub fn image(&mut self, bounds: Rect, radius: f32, id: Option<TextureId>) {
+        self.target_vec().push(Element::Image {
+            bounds,
+            radius,
+            id,
+            opacity: 1.0,
+        });
+    }
+
+    pub fn icon(&mut self, bounds: Rect, icon: Icon, ink: Color) {
+        self.target_vec().push(Element::Icon { bounds, icon, ink });
+    }
+
+    pub fn wavy_bar(&mut self, bounds: Rect, phase: f32, ink: Color) {
+        self.target_vec()
+            .push(Element::WavyBar { bounds, phase, ink });
+    }
+
+    pub fn text(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        ink: Color,
+        value: impl Into<String>,
+        width: f32,
+    ) {
+        self.target_vec().push(Element::Text {
+            x,
+            y,
+            size,
+            weight: TextWeight::Bold,
+            align: TextAlign::Left,
+            ink,
+            value: value.into(),
+            width,
+            highlight: None,
+            blur: 0.0,
+        });
+    }
+
+    pub fn text_styled(
+        &mut self,
+        bounds: Rect,
+        size: f32,
+        weight: TextWeight,
+        align: TextAlign,
+        ink: Color,
+        value: impl Into<String>,
+    ) {
+        self.target_vec().push(Element::Text {
+            x: bounds.x,
+            y: bounds.y,
+            size,
+            weight,
+            align,
+            ink,
+            value: value.into(),
+            width: bounds.w,
+            highlight: None,
+            blur: 0.0,
+        });
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn text_blurred(
+        &mut self,
+        bounds: Rect,
+        size: f32,
+        weight: TextWeight,
+        align: TextAlign,
+        ink: Color,
+        value: impl Into<String>,
+        blur: f32,
+    ) {
+        self.target_vec().push(Element::Text {
+            x: bounds.x,
+            y: bounds.y,
+            size,
+            weight,
+            align,
+            ink,
+            value: value.into(),
+            width: bounds.w,
+            highlight: None,
+            blur,
+        });
+    }
+
+    pub fn lyric(
+        &mut self,
+        bounds: Rect,
+        size: f32,
+        ink: Color,
+        dim: Color,
+        value: &str,
+        cutoff: f32,
+    ) {
+        self.target_vec().push(Element::Text {
+            x: bounds.x,
+            y: bounds.y,
+            size,
+            weight: TextWeight::Bold,
+            align: TextAlign::Left,
+            ink: dim,
+            value: value.into(),
+            width: bounds.w,
+            highlight: Some((ink, cutoff)),
+            blur: 0.0,
+        });
+    }
+}
+
+pub struct ArtworkPixels {
+    pub rgba: image::RgbaImage,
+}
+
+impl ArtworkPixels {
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        Self::decode_with_max(data, 1024)
+    }
+
+    pub fn decode_with_max(data: &[u8], max_dim: u32) -> Option<Self> {
+        use image::ImageReader;
+        use std::io::Cursor;
+        let mut image = ImageReader::new(Cursor::new(data))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(32 * 1024 * 1024);
+        image.limits(limits);
+        let image = image.decode().ok()?;
+        let limit = max_dim.max(64);
+        let rgba = if image.width() > limit || image.height() > limit {
+            image.thumbnail(limit, limit).to_rgba8()
+        } else {
+            image.into_rgba8()
+        };
+        Some(Self { rgba })
+    }
+}
