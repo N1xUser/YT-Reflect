@@ -381,8 +381,27 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
         rgb = photo.rgb;
         alpha = photo.a * coverage * v.color.a;
     } else if (kind == 3u) {
-        rgb = thumb.rgb;
-        alpha = thumb.a * coverage * v.color.a;
+        var t = thumb;
+        if (v.style.z > 0.0) {
+            // Gaussian blur in atlas UV space, clamped to this thumbnail's cell.
+            let sigma = v.style.z;
+            let lo = v.uv_clip.xy + vec2<f32>(0.5) / vec2<f32>(textureDimensions(thumbs));
+            let hi = v.uv_clip.zw - vec2<f32>(0.5) / vec2<f32>(textureDimensions(thumbs));
+            var acc = vec4<f32>(0.0);
+            var wsum = 0.0;
+            for (var iy = -4; iy <= 4; iy += 1) {
+                for (var ix = -4; ix <= 4; ix += 1) {
+                    let o = vec2<f32>(f32(ix), f32(iy)) * 0.5;
+                    let w = exp(-dot(o, o) * 0.5);
+                    let p = clamp(v.uv + o * sigma, lo, hi);
+                    acc += textureSampleLevel(thumbs, linear, p, 0.0) * w;
+                    wsum += w;
+                }
+            }
+            t = acc / wsum;
+        }
+        rgb = t.rgb;
+        alpha = t.a * coverage * v.color.a;
     } else if (kind == 4u) {
         let cutoff = v.style.z * v.size.x;
         alpha = v.color.a * mask * (1.0 - smoothstep(cutoff - 0.8, cutoff + 0.8, v.local.x));

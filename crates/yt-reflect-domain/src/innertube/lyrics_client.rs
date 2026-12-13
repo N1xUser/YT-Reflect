@@ -6,7 +6,7 @@ use crate::catalog::ResolvedLyrics;
 use crate::lyrics::Lyrics;
 
 const LRCLIB_BASE: &str = "https://lrclib.net/api";
-const LRCLIB_AGENT: &str = "YT-Reflect/1.0.0-beta.1 (https://github.com/N1xUser/YT-Reflect)";
+const LRCLIB_AGENT: &str = "YT-Reflect/1.0.1-beta.1 (https://github.com/N1xUser/YT-Reflect)";
 
 pub(crate) fn fetch_lrclib(
     http: &Client,

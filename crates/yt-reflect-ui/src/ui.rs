@@ -2037,7 +2037,9 @@ fn compose_top_picks_row(
         let hovered = is_hovered(&state.hover, &open_action)
             || is_hovered(&state.hover, &play_action)
             || more_hover;
+        let hovered = hovered && rect.contains(state.cursor[0], state.cursor[1]);
 
+        let layer = begin_card_hover(scene, rect, hovered, state);
         scene.solid(rect, 18.0, color(0x13151C, 0.96));
         scene.image(art_r, 18.0, card.image);
         scene.solid(
@@ -2073,6 +2075,7 @@ fn compose_top_picks_row(
             );
             scene.icon(more_r.inset(6.0), Icon::More, pal.white);
         }
+        scene.set_layer(layer);
         hits.push(Hit {
             bounds: rect,
             action: play_action,
@@ -7032,6 +7035,10 @@ fn compose_card_grid(
         } else {
             16.0
         };
+        let card_bounds = Rect::new(cx, cy, card_w, row_h);
+        let card_hovered = card_bounds.contains(state.cursor[0], state.cursor[1])
+            && (is_hovered(&state.hover, &open_action) || is_hovered(&state.hover, &play_action));
+        let layer = begin_card_hover(scene, card_bounds, card_hovered, state);
         scene.image(art_rect, radius, card.image);
         let play_rect = Rect::new(cx + card_w - 44.0, cy + card_w - 44.0, 34.0, 34.0);
         scene.solid(
@@ -7066,9 +7073,10 @@ fn compose_card_grid(
             pal.text_secondary,
             &card.subtitle,
         );
+        scene.set_layer(layer);
 
         hits.push(Hit {
-            bounds: Rect::new(cx, cy, card_w, row_h),
+            bounds: card_bounds,
             action: open_action,
         });
         hits.push(Hit {

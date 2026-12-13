@@ -17,6 +17,7 @@ use crate::{
     ArtworkPixels, Color, Element, Glass, GlassConfig, GlassStyle, Icon, Rect, Scene, TextureId,
 };
 
+const ARTWORK_FADE_SECS: f32 = 0.32;
 const SCENE: TextureFormat = TextureFormat::Rgba8Unorm;
 const MAX_QUADS: usize = 16384;
 const MAX_GLASS: usize = 64;
@@ -260,6 +261,7 @@ pub struct Renderer {
     artwork: Texture,
     artwork_dimensions: [u32; 2],
     has_artwork: bool,
+    artwork_fade_start: Option<std::time::Instant>,
     wallpaper: Texture,
     wallpaper_dimensions: [u32; 2],
     has_wallpaper: bool,
@@ -614,6 +616,7 @@ impl Renderer {
             artwork,
             artwork_dimensions: [1, 1],
             has_artwork: false,
+            artwork_fade_start: None,
             wallpaper,
             wallpaper_dimensions: [1, 1],
             has_wallpaper: false,
@@ -728,6 +731,18 @@ impl Renderer {
         self.thumbs.evict(id);
     }
 
+    /// Progress of the crossfade from the low-res fallback to the full artwork.
+    fn artwork_fade(&self) -> f32 {
+        self.artwork_fade_start.map_or(1.0, |start| {
+            (start.elapsed().as_secs_f32() / ARTWORK_FADE_SECS).clamp(0.0, 1.0)
+        })
+    }
+
+    /// True while the artwork crossfade still needs frames.
+    pub fn is_animating(&self) -> bool {
+        self.has_artwork && self.artwork_fade() < 1.0
+    }
+
     pub fn has_image(&self, id: TextureId) -> bool {
         self.thumbs.has(id)
     }
@@ -777,6 +792,11 @@ impl Renderer {
                 TextureUsages::COPY_DST,
             );
             self.artwork_dimensions = [1, 1];
+        }
+        if art.is_some() && !self.has_artwork {
+            self.artwork_fade_start = Some(std::time::Instant::now());
+        } else if art.is_none() {
+            self.artwork_fade_start = None;
         }
         self.has_artwork = art.is_some();
         self.rebind_scene();
@@ -1126,6 +1146,29 @@ impl Renderer {
                     fallback,
                     opacity,
                 } => {
+                    let fade = if self.has_artwork { self.artwork_fade() } else { 0.0 };
+                    if fade < 1.0 {
+                        if let Some(tex_id) = *fallback
+                            && let Some(uv) = self.thumbs.uv_cover(tex_id, *bounds)
+                        {
+                            // Low-res thumbnail stretched over a large area: blur it in the
+                            // shader so the upscaled pixels never show.
+                            let blur = if bounds.w.min(bounds.h) > 520.0 {
+                                uv[2].min(uv[3]) * 0.06
+                            } else {
+                                0.0
+                            };
+                            self.quads.push(Quad {
+                                bounds: bounds.physical(scale),
+                                color: [1.0, 1.0, 1.0, *opacity],
+                                uv,
+                                style: [radius * scale, 3.0, blur, 0.0],
+                                uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
+                            });
+                        } else if !self.has_artwork {
+                            self.push_placeholder(*bounds, *radius, scale, *opacity);
+                        }
+                    }
                     if self.has_artwork {
                         let [w, h] = self.artwork_dimensions;
                         let wide =
@@ -1135,25 +1178,14 @@ impl Renderer {
                         } else {
                             [0.0, (1.0 - wide) * 0.5, 1.0, wide]
                         };
+                        let eased = fade * fade * (3.0 - 2.0 * fade);
                         self.quads.push(Quad {
                             bounds: bounds.physical(scale),
-                            color: [1.0, 1.0, 1.0, *opacity],
+                            color: [1.0, 1.0, 1.0, *opacity * eased],
                             uv,
                             style: [radius * scale, 2.0, 0.0, 0.0],
                             uv_clip: FULL_UV_CLIP,
                         });
-                    } else if let Some(tex_id) = *fallback
-                        && let Some(uv) = self.thumbs.uv_cover(tex_id, *bounds)
-                    {
-                        self.quads.push(Quad {
-                            bounds: bounds.physical(scale),
-                            color: [1.0, 1.0, 1.0, *opacity],
-                            uv,
-                            style: [radius * scale, 3.0, 0.0, 0.0],
-                            uv_clip: FULL_UV_CLIP,
-                        });
-                    } else {
-                        self.push_placeholder(*bounds, *radius, scale, *opacity);
                     }
                 }
                 Element::Wallpaper {

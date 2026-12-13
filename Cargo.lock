@@ -5575,7 +5575,7 @@ dependencies = [
 
 [[package]]
 name = "yt-reflect-audio"
-version = "1.0.0-beta.1"
+version = "1.0.1-beta.1"
 dependencies = [
  "cpal",
  "opus1",
@@ -5587,7 +5587,7 @@ dependencies = [
 
 [[package]]
 name = "yt-reflect-desktop"
-version = "1.0.0-beta.1"
+version = "1.0.1-beta.1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -5610,7 +5610,7 @@ dependencies = [
 
 [[package]]
 name = "yt-reflect-domain"
-version = "1.0.0-beta.1"
+version = "1.0.1-beta.1"
 dependencies = [
  "reqwest",
  "serde",
@@ -5620,7 +5620,7 @@ dependencies = [
 
 [[package]]
 name = "yt-reflect-ui"
-version = "1.0.0-beta.1"
+version = "1.0.1-beta.1"
 dependencies = [
  "bytemuck",
  "fontdue",

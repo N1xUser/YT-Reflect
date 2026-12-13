@@ -4558,6 +4558,7 @@ impl ApplicationHandler<Event> for App {
             || dock_animating
             || collection_animating
             || self.artwork.has_pending_uploads()
+            || self.renderer.as_ref().is_some_and(Renderer::is_animating)
             || self.smoke
             || self.mood_bench.active;
         if update {
