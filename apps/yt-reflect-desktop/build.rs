@@ -6,8 +6,8 @@ fn main() {
             .set_icon("assets/yt-reflect.ico")
             .set("ProductName", "Youtube Reflect")
             .set("FileDescription", "Youtube Reflect")
-            .set("ProductVersion", "1.1.6")
-            .set("FileVersion", "1.1.6.0")
+            .set("ProductVersion", "1.1.7")
+            .set("FileVersion", "1.1.7.0")
             .compile()
             .expect("compile Windows app icon");
     }

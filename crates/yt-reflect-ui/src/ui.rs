@@ -924,7 +924,7 @@ pub fn compose_ui(
             };
         compose_now_playing_toast(scene, area_w, state, &pal);
         if state.anim.hover_alpha.value > 0.02 {
-            compose_hover_glass(scene, state);
+            compose_hover_glass(scene, state, pal.dock_top);
         }
         if let Some(menu) = &state.context_menu {
             compose_context_menu(scene, hits, width, height, menu, state, &pal);
@@ -1045,7 +1045,7 @@ pub fn compose_ui(
     compose_top_header(scene, hits, width, header_h, state, &pal);
     compose_sidebar(scene, hits, sidebar_rect, collapsed, state, &pal);
     if state.anim.hover_alpha.value > 0.02 {
-        compose_hover_glass(scene, state);
+        compose_hover_glass(scene, state, pal.dock_top);
     }
 
     if has_drawer {
@@ -1162,7 +1162,7 @@ fn compose_startup_splash(
     });
 }
 
-fn compose_hover_glass(scene: &mut Scene, state: &UiViewState) {
+fn compose_hover_glass(scene: &mut Scene, state: &UiViewState, dock_top: f32) {
     let a = state.anim.hover_alpha.value.clamp(0.0, 1.0);
     let w = state.anim.hover_w.value;
     let h = state.anim.hover_h.value;
@@ -1170,6 +1170,9 @@ fn compose_hover_glass(scene: &mut Scene, state: &UiViewState) {
         return;
     }
     let bounds = Rect::new(state.anim.hover_x.value, state.anim.hover_y.value, w, h);
+    if h > 64.0 && (bounds.y < 54.0 || bounds.y + bounds.h > dock_top + 4.0) {
+        return;
+    }
     let max_r = (w.min(h) * 0.5).max(0.0);
     let radius = state.anim.hover_r.value.clamp(0.0, max_r);
     scene.glass_styled(Glass {
@@ -2129,7 +2132,7 @@ fn compose_top_picks_row(
             || more_hover;
         let hovered = hovered && rect.contains(state.cursor[0], state.cursor[1]);
 
-        let layer = begin_card_hover(scene, rect, hovered, state);
+        let layer = begin_card_hover(scene, rect, hovered, state, pal);
         scene.solid(rect, 18.0, color(0x13151C, 0.96));
         scene.image(art_r, 18.0, card.image);
         scene.solid(
@@ -2590,8 +2593,18 @@ fn hover_glass_intersects(state: &UiViewState, bounds: Rect) -> bool {
         && hy + hh > bounds.y
 }
 
-fn begin_card_hover(scene: &mut Scene, bounds: Rect, hovered: bool, state: &UiViewState) -> Layer {
+fn begin_card_hover(
+    scene: &mut Scene,
+    bounds: Rect,
+    hovered: bool,
+    state: &UiViewState,
+    pal: &Palette,
+) -> Layer {
     let previous = scene.layer();
+    let unobstructed = bounds.y >= 58.0 && bounds.y + bounds.h <= pal.dock_top;
+    if !unobstructed {
+        return previous;
+    }
     if hovered {
         if state.anim.hover_alpha.value <= 0.02 {
             scene.glass_styled(Glass {
@@ -2607,7 +2620,7 @@ fn begin_card_hover(scene: &mut Scene, bounds: Rect, hovered: bool, state: &UiVi
             });
         }
         scene.set_layer(Layer::Overlay);
-    } else if bounds.y >= 58.0 && hover_glass_intersects(state, bounds) {
+    } else if hover_glass_intersects(state, bounds) {
         scene.set_layer(Layer::Overlay);
     }
     previous
@@ -2939,7 +2952,13 @@ fn compose_library(
         if cy + row_h >= -20.0 && cy <= viewport_h + 20.0 {
             let bounds = Rect::new(cx, cy, card_w, row_h);
             let art_r = Rect::new(cx, cy, card_w, card_w);
-            let layer = begin_card_hover(scene, bounds, is_card_hovered(state, bounds, &action), state);
+            let layer = begin_card_hover(
+                scene,
+                bounds,
+                is_card_hovered(state, bounds, &action),
+                state,
+                pal,
+            );
             scene.solid(art_r, 16.0, color(hex, 1.0));
             let icon_s = (card_w * 0.34).clamp(28.0, 52.0);
             scene.icon(
@@ -2985,7 +3004,7 @@ fn compose_library(
             let art_r = Rect::new(cx, cy, card_w, card_w);
             let action = UiAction::OpenPlaylist(pl.id.clone());
             let hovered = is_card_hovered(state, bounds, &action);
-            let layer = begin_card_hover(scene, bounds, hovered, state);
+            let layer = begin_card_hover(scene, bounds, hovered, state, pal);
             scene.image(art_r, 16.0, pl.image);
             if hovered {
                 let pr = Rect::new(cx + card_w - 44.0, cy + card_w - 44.0, 34.0, 34.0);
@@ -3036,7 +3055,13 @@ fn compose_library(
             } else {
                 16.0
             };
-            let layer = begin_card_hover(scene, bounds, is_card_hovered(state, bounds, &action), state);
+            let layer = begin_card_hover(
+                scene,
+                bounds,
+                is_card_hovered(state, bounds, &action),
+                state,
+                pal,
+            );
             scene.image(art_r, radius, card.image);
             let align = if card.kind == UiItemKind::Artist {
                 TextAlign::Center
@@ -3157,7 +3182,7 @@ fn compose_radio(
             id: card.id.clone(),
         };
         let hovered = is_card_hovered(state, rect, &play_action);
-        let layer = begin_card_hover(scene, rect, hovered, state);
+        let layer = begin_card_hover(scene, rect, hovered, state, pal);
         scene.image(rect, 18.0, card.image);
         scene.solid(
             Rect::new(cx, cy + card_w - 60.0, card_w, 60.0),
@@ -7601,7 +7626,7 @@ fn compose_card_grid(
         let card_bounds = Rect::new(cx, cy, card_w, row_h);
         let card_hovered = card_bounds.contains(state.cursor[0], state.cursor[1])
             && (is_hovered(&state.hover, &open_action) || is_hovered(&state.hover, &play_action));
-        let layer = begin_card_hover(scene, card_bounds, card_hovered, state);
+        let layer = begin_card_hover(scene, card_bounds, card_hovered, state, pal);
         scene.image(art_rect, radius, card.image);
         let play_rect = Rect::new(cx + card_w - 44.0, cy + card_w - 44.0, 34.0, 34.0);
         scene.solid(
