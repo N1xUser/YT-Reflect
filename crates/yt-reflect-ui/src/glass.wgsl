@@ -137,8 +137,9 @@ fn glass(v: VertexOut) -> @location(0) vec4<f32> {
     let p = position - u.rect.xy;
     let pixel = vec2<f32>(abs(dpdx(position.x)), abs(dpdy(position.y)));
     let d = sdf(p);
-    let pad = max(max(pixel.x, pixel.y) * 2.5, 2.0);
-    if (d > pad) {
+    let aa = max(fwidth(d), 0.75);
+    let coverage = 1.0 - smoothstep(-aa, aa, d);
+    if (coverage <= 0.001) {
         discard;
     }
     let d_in = min(d, -0.001);
@@ -171,7 +172,13 @@ fn glass(v: VertexOut) -> @location(0) vec4<f32> {
     let l2 = normalize(vec3<f32>(-u.lighting.z, -u.lighting.w, 0.52));
     let spec1 = pow(max(dot(n3, l1), 0.0), 14.0);
     let spec2 = pow(max(dot(n3, l2), 0.0), 18.0) * 0.45;
-    let spec_weight = (fresnel * 0.18 + spec1 * 0.46 + spec2 * 0.28) * u.lighting.y;
+    let rim_w = max(u.extra.y, 0.65);
+    let rim_line = 1.0 - smoothstep(0.0, rim_w, abs(d + rim_w * 0.45));
+    let rim_dir = 0.16
+        + 0.68 * max(dot(normal, u.lighting.zw), 0.0)
+        + 0.36 * max(dot(normal, -u.lighting.zw), 0.0);
+    let spec_weight = (fresnel * 0.18 + spec1 * 0.46 + spec2 * 0.28 + rim_line * rim_dir * 0.55)
+        * u.lighting.y;
     let highlight = u.highlight_rgb.rgb * spec_weight;
 
     let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -179,7 +186,8 @@ fn glass(v: VertexOut) -> @location(0) vec4<f32> {
     let grain = fract(52.9829189 * fract(dot(floor(v.position.xy), vec2<f32>(0.06711056, 0.00583715))));
     let dither = (grain - 0.5) * (1.0 + u.extra.z * 2.5) / 255.0;
     let linear = mix(saturated, u.tint.rgb, u.tint.a) + highlight + vec3<f32>(dither);
-    return vec4<f32>(clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    let alpha = coverage * u.highlight_rgb.a;
+    return vec4<f32>(clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
 }
 
 @fragment
@@ -192,14 +200,15 @@ fn glass_composite(v: VertexOut) -> @location(0) vec4<f32> {
     if (coverage <= 0.001) {
         discard;
     }
-    let base_rgb = textureSampleLevel(scene, bilinear, clamp(v.uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
+    let sampled = textureSampleLevel(scene, bilinear, clamp(v.uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0);
+    let base_rgb = sampled.rgb / max(sampled.a, 0.001);
     let normal = lens_normal(p);
     let rim_w = max(u.extra.y, 0.65);
     let rim_line = 1.0 - smoothstep(0.0, rim_w, abs(d + rim_w * 0.45));
     let rim_dir = 0.16
         + 0.68 * max(dot(normal, u.lighting.zw), 0.0)
         + 0.36 * max(dot(normal, -u.lighting.zw), 0.0);
-    let rim_highlight = u.highlight_rgb.rgb * (rim_line * rim_dir * 0.55 * u.lighting.y);
+    let rim_highlight = u.highlight_rgb.rgb * (rim_line * rim_dir * 0.35 * u.lighting.y);
     let final_rgb = clamp(base_rgb + rim_highlight, vec3<f32>(0.0), vec3<f32>(1.0));
     let alpha = coverage * u.highlight_rgb.a;
     return vec4<f32>(final_rgb * alpha, alpha);

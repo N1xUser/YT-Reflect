@@ -247,6 +247,7 @@ pub struct Renderer {
     blur_up: RenderPipeline,
     edge_blur_pipeline: RenderPipeline,
     glass_pipeline: RenderPipeline,
+    glass_direct_pipeline: RenderPipeline,
     glass_composite: RenderPipeline,
     glass_scale: u32,
     screen_uniform: Buffer,
@@ -481,6 +482,15 @@ impl Renderer {
             Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             &[],
         );
+        let glass_direct_pipeline = pipeline(
+            &device,
+            &glass_layout,
+            &glass_shader,
+            ("vertex", "glass"),
+            config.format,
+            Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            &[],
+        );
 
         let glass_composite = pipeline(
             &device,
@@ -602,6 +612,7 @@ impl Renderer {
             blur_up,
             edge_blur_pipeline,
             glass_pipeline,
+            glass_direct_pipeline,
             glass_composite,
             glass_scale: crate::DEFAULT_GLASS_RENDER_SCALE,
             screen_uniform,
@@ -1011,7 +1022,14 @@ impl Renderer {
                 );
             }
         }
-        if !scene.glass.is_empty() {
+        let is_small_glass = |w: u32, h: u32| -> bool {
+            self.glass_scale >= 100 || (w as u64 * h as u64) <= 20_000
+        };
+        let has_scaled_glass = clips
+            .iter()
+            .flatten()
+            .any(|&[_, _, w, h]| !is_small_glass(w, h));
+        if has_scaled_glass {
             let [glass_w, glass_h] = self.targets.glass_size;
             let mut pass = pass_with_clear(
                 &mut render,
@@ -1020,11 +1038,13 @@ impl Renderer {
             );
             pass.set_pipeline(&self.glass_pipeline);
             for (i, clip) in clips.iter().enumerate() {
-                if let Some([x, y, w, h]) = *clip {
-                    let left = (x * glass_w / width).saturating_sub(3);
-                    let top = (y * glass_h / height).saturating_sub(3);
-                    let right = (((x + w) * glass_w).div_ceil(width) + 3).min(glass_w);
-                    let bottom = (((y + h) * glass_h).div_ceil(height) + 3).min(glass_h);
+                if let Some([x, y, w, h]) = *clip
+                    && !is_small_glass(w, h)
+                {
+                    let left = x * glass_w / width;
+                    let top = y * glass_h / height;
+                    let right = ((x + w) * glass_w).div_ceil(width).min(glass_w);
+                    let bottom = ((y + h) * glass_h).div_ceil(height).min(glass_h);
                     if right > left && bottom > top {
                         pass.set_scissor_rect(left, top, right - left, bottom - top);
                         pass.set_bind_group(
@@ -1065,15 +1085,24 @@ impl Renderer {
                 pass.draw(0..6, base_end..shadow_end);
             }
             if !scene.glass.is_empty() {
-                pass.set_pipeline(&self.glass_composite);
                 for (i, clip) in clips.iter().enumerate() {
                     if let Some([x, y, w, h]) = *clip {
                         pass.set_scissor_rect(x, y, w, h);
-                        pass.set_bind_group(
-                            0,
-                            &self.targets.glass_composite_group,
-                            &[self.optics_stride * (i as u32 + 1)],
-                        );
+                        if is_small_glass(w, h) {
+                            pass.set_pipeline(&self.glass_direct_pipeline);
+                            pass.set_bind_group(
+                                0,
+                                &self.targets.glass_group,
+                                &[self.optics_stride * (i as u32 + 1)],
+                            );
+                        } else {
+                            pass.set_pipeline(&self.glass_composite);
+                            pass.set_bind_group(
+                                0,
+                                &self.targets.glass_composite_group,
+                                &[self.optics_stride * (i as u32 + 1)],
+                            );
+                        }
                         pass.draw(0..3, 0..1);
                     }
                 }
