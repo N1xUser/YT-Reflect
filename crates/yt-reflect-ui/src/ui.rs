@@ -410,6 +410,8 @@ pub struct UiViewState<'a> {
     pub debug_terminal_open: bool,
     pub player_config: PlayerConfig,
     pub lyrics_config: LyricsConfig,
+    pub keyboard_shortcuts_enabled: bool,
+    pub toggle_positions: Option<&'a std::collections::HashMap<u64, f32>>,
     pub audio_quality: AudioQualityPref,
     pub quality_menu_open: bool,
     pub anim: UiAnimState,
@@ -485,6 +487,8 @@ impl Default for UiViewState<'_> {
             debug_terminal_open: false,
             player_config: PlayerConfig::default(),
             lyrics_config: LyricsConfig::default(),
+            keyboard_shortcuts_enabled: true,
+            toggle_positions: None,
             audio_quality: AudioQualityPref::Auto,
             quality_menu_open: false,
             anim: UiAnimState::default(),
@@ -552,6 +556,7 @@ pub enum UiAction {
     RefreshAudioOutputDevices,
     ToggleDiscordRpc,
     ToggleDiscordMuteOnStream,
+    ToggleKeyboardShortcuts,
     ToggleEqEnabled,
     ResetEqFlat,
     SetEqBand {
@@ -644,15 +649,45 @@ pub struct Hit {
     pub action: UiAction,
 }
 
+pub fn toggle_action_key(action: &UiAction) -> Option<u64> {
+    use crate::{GlassToggle, PlayerToggle};
+    Some(match action {
+        UiAction::ToggleGlassBool(t) => match t {
+            GlassToggle::ChromaticEnabled => 101,
+            GlassToggle::DepthEffect => 102,
+            GlassToggle::AdaptiveContrast => 103,
+            GlassToggle::GlassMiniPlayer => 104,
+            GlassToggle::GlassNavBar => 105,
+            GlassToggle::GlassSidePanel => 106,
+            GlassToggle::SidePanelOverride => 107,
+            GlassToggle::EdgeBlurTop => 108,
+            GlassToggle::EdgeBlurBottom => 109,
+        },
+        UiAction::TogglePlayerOption(t) => match t {
+            PlayerToggle::Video => 201,
+            PlayerToggle::FullBleed => 202,
+            PlayerToggle::GlassBackground => 203,
+            PlayerToggle::ArtworkShadow => 204,
+            PlayerToggle::ShowNextTrack => 205,
+            PlayerToggle::ShowVolumeBar => 206,
+            PlayerToggle::WavySeekBar => 207,
+        },
+        UiAction::ToggleLyricsGlow => 301,
+        UiAction::ToggleEqEnabled => 302,
+        UiAction::ToggleAudioNormalization => 303,
+        UiAction::ToggleDolbyAtmos => 304,
+        UiAction::ToggleDiscordRpc => 305,
+        UiAction::ToggleDiscordMuteOnStream => 306,
+        UiAction::ToggleKeyboardShortcuts => 307,
+        _ => return None,
+    })
+}
+
 pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
     let hit = hits.iter().rev().find(|hit| hit.bounds.contains(x, y))?;
     let r = match &hit.action {
         UiAction::PlayTrack { .. }
         | UiAction::PlayQueueTrack(_)
-        | UiAction::ToggleGlassBool(_)
-        | UiAction::TogglePlayerOption(_)
-        | UiAction::ToggleLyricsGlow
-        | UiAction::ToggleEqEnabled
         | UiAction::SetAudioQuality(_) => 14.0,
         UiAction::OpenLibrarySection(_) | UiAction::OpenPlaylist(_) | UiAction::SelectTab(_)
             if hit.bounds.h <= 64.0 => 14.0,
@@ -674,8 +709,6 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
         | UiAction::ResetEqFlat
         | UiAction::ToggleCrossfade
         | UiAction::SelectDolbyAtmosMode(_)
-        | UiAction::SelectAudioOutputDevice(_)
-        | UiAction::RefreshAudioOutputDevices
         | UiAction::OpenSettingsTab(_) => (hit.bounds.h * 0.5).clamp(12.0, 22.0),
         _ => return None,
     };
@@ -683,7 +716,7 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
 }
 
 pub fn volume_fraction(bounds: Rect, x: f32) -> f32 {
-    if bounds.h >= 28.0 && bounds.w > 72.0 {
+    if (bounds.h - 34.0).abs() < 0.5 && bounds.w > 140.0 {
         let min_fill = 62.0_f32.min(bounds.w - 6.0);
         let zero_x = bounds.x + 3.0 + min_fill;
         let full_x = bounds.x + bounds.w - 3.0;
@@ -3883,7 +3916,7 @@ fn compose_settings(
         }
         SettingsTab::PlayerLyrics => {
             compose_settings_player_lyrics(scene, hits, x0, y, inner_w, state, pal);
-            y + 780.0
+            y + 840.0
         }
         SettingsTab::Equalizer => {
             compose_settings_equalizer(scene, hits, x0, y, inner_w, viewport_h, state, pal)
@@ -4369,6 +4402,7 @@ fn compose_settings_glass(
                 label,
                 enabled,
                 UiAction::ToggleGlassBool(toggle),
+                state,
                 pal,
             );
         }
@@ -4710,6 +4744,7 @@ fn compose_settings_player_lyrics(
             label,
             enabled,
             UiAction::TogglePlayerOption(toggle),
+            state,
             pal,
         );
         y += 50.0;
@@ -4794,6 +4829,18 @@ fn compose_settings_player_lyrics(
         "Lyrics Highlight Glow",
         state.lyrics_config.glow,
         UiAction::ToggleLyricsGlow,
+        state,
+        pal,
+    );
+    y += 56.0;
+    compose_toggle_row(
+        scene,
+        hits,
+        Rect::new(x0, y, inner_w.min(580.0), 44.0),
+        "Enable Keyboard Shortcuts",
+        state.keyboard_shortcuts_enabled,
+        UiAction::ToggleKeyboardShortcuts,
+        state,
         pal,
     );
 }
@@ -4831,6 +4878,7 @@ fn compose_settings_equalizer(
             "Audio Normalization (-14 LUFS)",
             state.eq.normalization_enabled,
             UiAction::ToggleAudioNormalization,
+            state,
             pal,
         );
     }
@@ -4844,6 +4892,7 @@ fn compose_settings_equalizer(
             "Dolby Atmos Spatial Audio (JOCForge)",
             state.eq.dolby_atmos_enabled,
             UiAction::ToggleDolbyAtmos,
+            state,
             pal,
         );
     }
@@ -4913,6 +4962,7 @@ fn compose_settings_equalizer(
                 "Enable 10-Band Equalizer",
                 eq_active,
                 UiAction::ToggleEqEnabled,
+                state,
                 pal,
             );
             pill_button_base(
@@ -5235,6 +5285,7 @@ fn compose_settings_discord(
             "Enable Discord Rich Presence",
             state.discord.rpc_enabled,
             UiAction::ToggleDiscordRpc,
+            state,
             pal,
         );
     }
@@ -5248,6 +5299,7 @@ fn compose_settings_discord(
             "Disable music during Discord streams",
             state.discord.mute_on_stream,
             UiAction::ToggleDiscordMuteOnStream,
+            state,
             pal,
         );
     }
@@ -5292,6 +5344,7 @@ fn compose_settings_discord(
     y + 24.0
 }
 
+#[expect(clippy::too_many_arguments)]
 fn compose_toggle_row(
     scene: &mut Scene,
     hits: &mut Vec<Hit>,
@@ -5299,35 +5352,56 @@ fn compose_toggle_row(
     label: &str,
     enabled: bool,
     action: UiAction,
+    state: &UiViewState,
     pal: &Palette,
 ) {
     let prev_layer = scene.layer();
     let in_base_visible =
         prev_layer == Layer::Base && rect.y >= 58.0 && rect.y + rect.h <= pal.dock_top;
-    scene.solid(rect, 14.0, pal.surface);
-    let sw = Rect::new(rect.x + rect.w - 64.0, rect.y + 10.0, 50.0, 24.0);
-    scene.solid(
-        sw,
-        12.0,
-        if enabled {
-            pal.switch_green
-        } else {
-            color(0x2B303E, 1.0)
-        },
-    );
-    let knob_w = 30.0;
-    let knob_h = 28.0;
-    let knob_x = if enabled {
-        sw.x + sw.w - knob_w + 3.0
+    let hovered = is_hovered(&state.hover, &action);
+    let row_bg = if hovered {
+        [
+            (pal.surface[0] + 0.035).min(1.0),
+            (pal.surface[1] + 0.035).min(1.0),
+            (pal.surface[2] + 0.045).min(1.0),
+            (pal.surface[3] + 0.06).min(1.0),
+        ]
     } else {
-        sw.x - 3.0
+        pal.surface
     };
-    let knob_rect = Rect::new(knob_x, sw.y - 2.0, knob_w, knob_h);
+    scene.solid(rect, 14.0, row_bg);
+    let t = toggle_action_key(&action)
+        .and_then(|key| state.toggle_positions.and_then(|map| map.get(&key).copied()))
+        .unwrap_or(if enabled { 1.0 } else { 0.0 })
+        .clamp(0.0, 1.0);
+    let off_col = color(0x2B303E, 1.0);
+    let on_col = pal.switch_green;
+    let track_col = [
+        off_col[0] + (on_col[0] - off_col[0]) * t,
+        off_col[1] + (on_col[1] - off_col[1]) * t,
+        off_col[2] + (on_col[2] - off_col[2]) * t,
+        off_col[3] + (on_col[3] - off_col[3]) * t,
+    ];
+    let sw = Rect::new(rect.x + rect.w - 64.0, rect.y + 10.0, 50.0, 24.0);
+    scene.solid(sw, 12.0, track_col);
+    let motion = (t * (1.0 - t) * 4.0).clamp(0.0, 1.0);
+    let base_knob_w = 30.0;
+    let knob_w = base_knob_w + 5.0 * motion;
+    let knob_h = 28.0 - 1.5 * motion;
+    let off_cx = sw.x - 3.0 + base_knob_w * 0.5;
+    let on_cx = sw.x + sw.w - base_knob_w + 3.0 + base_knob_w * 0.5;
+    let knob_cx = off_cx + (on_cx - off_cx) * t;
+    let knob_rect = Rect::new(
+        knob_cx - knob_w * 0.5,
+        sw.y + sw.h * 0.5 - knob_h * 0.5,
+        knob_w,
+        knob_h,
+    );
     if in_base_visible {
         scene.glass_styled(Glass {
             bounds: knob_rect,
             radius: knob_h * 0.5,
-            tint: color(0xFFFFFF, if enabled { 0.24 } else { 0.18 }),
+            tint: color(0xFFFFFF, 0.18 + 0.06 * t),
             lens: 18.0,
             rim: 0.42,
             saturation: 1.75,
@@ -5340,7 +5414,7 @@ fn compose_toggle_row(
             knob_rect,
             knob_h * 0.5,
             1.0,
-            color(0xFFFFFF, if enabled { 0.42 } else { 0.28 }),
+            color(0xFFFFFF, 0.28 + 0.14 * t),
         );
     } else {
         scene.solid(knob_rect, knob_h * 0.5, pal.white);
@@ -7815,7 +7889,9 @@ fn pill_button_base(
         });
     } else if active {
         scene.solid(rect, rect.h * 0.5, color(0xFF2848, 0.78));
-    } else if !hovered {
+    } else if hovered {
+        scene.solid(rect, rect.h * 0.5, color(0xFFFFFF, 0.16));
+    } else {
         scene.solid(rect, rect.h * 0.5, color(0x13151C, 0.72));
     }
     if can_glass {

@@ -277,7 +277,7 @@ pub struct Renderer {
 struct Targets {
     scene: TextureView,
     glass_color: TextureView,
-    glass_present_group: BindGroup,
+    glass_composite_group: BindGroup,
     glass_size: [u32; 2],
     blur: [TextureView; BLUR_STAGES],
     blur_groups: [BindGroup; BLUR_STAGES],
@@ -484,9 +484,9 @@ impl Renderer {
 
         let glass_composite = pipeline(
             &device,
-            &scene_layout,
-            &scene_shader,
-            ("fullscreen", "present_scene"),
+            &glass_layout,
+            &glass_shader,
+            ("vertex", "glass_composite"),
             config.format,
             Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             &[],
@@ -715,9 +715,7 @@ impl Renderer {
         let assets = self.assets();
         let scene_group = assets.scene_group(&assets.empty.create_view(&Default::default()));
         let present_group = assets.scene_group(&self.targets.scene);
-        let glass_present_group = assets.scene_group(&self.targets.glass_color);
         self.targets.scene_group = scene_group;
-        self.targets.glass_present_group = glass_present_group;
         self.targets.present_group = present_group;
     }
 
@@ -1021,19 +1019,21 @@ impl Renderer {
                 wgpu::Color::TRANSPARENT,
             );
             pass.set_pipeline(&self.glass_pipeline);
-            for (i, clip) in clips.into_iter().enumerate() {
-                if let Some([x, y, w, h]) = clip {
-                    let left = x * glass_w / width;
-                    let top = y * glass_h / height;
-                    let right = ((x + w) * glass_w).div_ceil(width);
-                    let bottom = ((y + h) * glass_h).div_ceil(height);
-                    pass.set_scissor_rect(left, top, right - left, bottom - top);
-                    pass.set_bind_group(
-                        0,
-                        &self.targets.glass_group,
-                        &[self.optics_stride * (i as u32 + 1)],
-                    );
-                    pass.draw(0..3, 0..1);
+            for (i, clip) in clips.iter().enumerate() {
+                if let Some([x, y, w, h]) = *clip {
+                    let left = (x * glass_w / width).saturating_sub(3);
+                    let top = (y * glass_h / height).saturating_sub(3);
+                    let right = (((x + w) * glass_w).div_ceil(width) + 3).min(glass_w);
+                    let bottom = (((y + h) * glass_h).div_ceil(height) + 3).min(glass_h);
+                    if right > left && bottom > top {
+                        pass.set_scissor_rect(left, top, right - left, bottom - top);
+                        pass.set_bind_group(
+                            0,
+                            &self.targets.glass_group,
+                            &[self.optics_stride * (i as u32 + 1)],
+                        );
+                        pass.draw(0..3, 0..1);
+                    }
                 }
             }
         }
@@ -1066,8 +1066,18 @@ impl Renderer {
             }
             if !scene.glass.is_empty() {
                 pass.set_pipeline(&self.glass_composite);
-                pass.set_bind_group(0, &self.targets.glass_present_group, &[]);
-                pass.draw(0..3, 0..1);
+                for (i, clip) in clips.iter().enumerate() {
+                    if let Some([x, y, w, h]) = *clip {
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.set_bind_group(
+                            0,
+                            &self.targets.glass_composite_group,
+                            &[self.optics_stride * (i as u32 + 1)],
+                        );
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+                pass.set_scissor_rect(0, 0, width, height);
             }
             if overlay_end > shadow_end {
                 pass.set_pipeline(&self.rectangle_pipeline);
@@ -1586,11 +1596,11 @@ impl Targets {
         let glass_group = assets.glass_group(&blur[4], &scene);
         let scene_group = assets.scene_group(&empty_view);
         let present_group = assets.scene_group(&scene);
-        let glass_present_group = assets.scene_group(&glass_color);
+        let glass_composite_group = assets.glass_group(&glass_color, &empty_view);
         Self {
             scene,
             glass_color,
-            glass_present_group,
+            glass_composite_group,
             glass_size: [glass_w, glass_h],
             blur,
             blur_groups,

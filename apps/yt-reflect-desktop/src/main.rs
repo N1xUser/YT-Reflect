@@ -40,12 +40,13 @@ use yt_reflect_ui::ui::{
     UiAction, UiArtistDetail, UiBrowsePage, UiCard, UiCollectionDetail, UiContextMenu,
     UiDiscordState, UiEqState,
     UiItemKind, UiLyricLine, UiMoodCard, UiPlayback, UiPlaylistRef, UiSearchPage, UiShelf,
-    UiTrack, UiViewState, compose_ui, hit_at, hover_target_at, same_target, volume_fraction,
+    UiTrack, UiViewState, compose_ui, hit_at, hover_target_at, same_target, toggle_action_key,
+    volume_fraction,
 };
 use yt_reflect_ui::{
     APP_NAME, AppBackgroundMode, ArtworkPixels, AudioQualityPref, BackgroundVideoQuality,
-    Bootstrap, DrawResult, GlassConfig, GraphicsInstance, PlayerToggle, Rect, Renderer, Scene,
-    SettingsTab, Spring, UiAnimState,
+    Bootstrap, DrawResult, GlassConfig, GlassToggle, GraphicsInstance, PlayerToggle, Rect,
+    Renderer, Scene, SettingsTab, Spring, UiAnimState,
 };
 use model::{
     PlayQueue, QueueItem, TrackSource, album_to_ui, artist_to_ui, catalog_item_to_card,
@@ -404,6 +405,8 @@ struct App {
     output_devices: Vec<String>,
     last_discord_key: Option<(String, bool, u64)>,
     last_discord_update: Instant,
+    toggle_springs: HashMap<u64, Spring>,
+    toggle_positions: HashMap<u64, f32>,
     drag_slider: Option<(Rect, UiAction)>,
     home_feed: Option<HomeFeed>,
     home_chips: Vec<String>,
@@ -632,6 +635,8 @@ impl App {
             output_devices,
             last_discord_key: None,
             last_discord_update: Instant::now() - Duration::from_secs(10),
+            toggle_springs: HashMap::new(),
+            toggle_positions: HashMap::new(),
             drag_slider: None,
             home_feed: None,
             home_chips: Vec::new(),
@@ -945,6 +950,54 @@ impl App {
             };
             self.discord_rpc.update(payload);
         }
+    }
+
+    fn sync_toggle_springs(&mut self, dt: f32) -> bool {
+        let g = self.prefs.glass_config;
+        let p = self.prefs.player_config;
+        let pairs: [(UiAction, bool); 23] = [
+            (UiAction::ToggleGlassBool(GlassToggle::ChromaticEnabled), g.chromatic_enabled),
+            (UiAction::ToggleGlassBool(GlassToggle::DepthEffect), g.depth_effect),
+            (UiAction::ToggleGlassBool(GlassToggle::AdaptiveContrast), g.adaptive_contrast),
+            (UiAction::ToggleGlassBool(GlassToggle::GlassMiniPlayer), g.glass_mini_player),
+            (UiAction::ToggleGlassBool(GlassToggle::GlassNavBar), g.glass_nav_bar),
+            (UiAction::ToggleGlassBool(GlassToggle::GlassSidePanel), g.glass_side_panel),
+            (UiAction::ToggleGlassBool(GlassToggle::SidePanelOverride), g.side_panel.enabled),
+            (UiAction::ToggleGlassBool(GlassToggle::EdgeBlurTop), g.edge_blur_top),
+            (UiAction::ToggleGlassBool(GlassToggle::EdgeBlurBottom), g.edge_blur_bottom),
+            (UiAction::TogglePlayerOption(PlayerToggle::Video), p.video_enabled),
+            (UiAction::TogglePlayerOption(PlayerToggle::FullBleed), p.full_bleed),
+            (UiAction::TogglePlayerOption(PlayerToggle::GlassBackground), p.glass_background),
+            (UiAction::TogglePlayerOption(PlayerToggle::ArtworkShadow), p.artwork_shadow),
+            (UiAction::TogglePlayerOption(PlayerToggle::ShowNextTrack), p.show_next_track),
+            (UiAction::TogglePlayerOption(PlayerToggle::ShowVolumeBar), p.show_volume_bar),
+            (UiAction::TogglePlayerOption(PlayerToggle::WavySeekBar), p.wavy_seek_bar),
+            (UiAction::ToggleLyricsGlow, self.prefs.lyrics_config.glow),
+            (UiAction::ToggleEqEnabled, self.prefs.eq_enabled && !self.prefs.dolby_atmos),
+            (UiAction::ToggleAudioNormalization, self.prefs.audio_normalization),
+            (UiAction::ToggleDolbyAtmos, self.prefs.dolby_atmos),
+            (UiAction::ToggleDiscordRpc, self.prefs.discord_rpc_enabled),
+            (UiAction::ToggleDiscordMuteOnStream, self.prefs.discord_mute_on_stream),
+            (UiAction::ToggleKeyboardShortcuts, self.prefs.keyboard_shortcuts_enabled),
+        ];
+
+        let mut animating = false;
+        for (action, enabled) in pairs {
+            if let Some(key) = toggle_action_key(&action) {
+                let target = if enabled { 1.0 } else { 0.0 };
+                let spring = self
+                    .toggle_springs
+                    .entry(key)
+                    .or_insert_with(|| Spring::new(target, 380.0, 26.0));
+                spring.set_target(target);
+                if spring.step(dt) {
+                    animating = true;
+                }
+                self.toggle_positions
+                    .insert(key, spring.value.clamp(0.0, 1.0));
+            }
+        }
+        animating
     }
 
     fn index_track(&mut self, track: &Track) {
@@ -2250,6 +2303,10 @@ impl App {
                 }
                 self.checkpoint();
             }
+            UiAction::ToggleKeyboardShortcuts => {
+                self.prefs.keyboard_shortcuts_enabled = !self.prefs.keyboard_shortcuts_enabled;
+                self.checkpoint();
+            }
             UiAction::ToggleEqEnabled => {
                 if self.prefs.dolby_atmos {
                     return;
@@ -2752,6 +2809,10 @@ impl App {
                     }
                 }
             }
+        }
+
+        if !self.prefs.keyboard_shortcuts_enabled {
+            return;
         }
 
         if key == &Key::Named(NamedKey::Space) && !repeat {
@@ -3946,6 +4007,8 @@ impl App {
             debug_terminal_open: self.diagnostics.is_open(),
             player_config: self.prefs.player_config,
             lyrics_config: self.prefs.lyrics_config,
+            keyboard_shortcuts_enabled: self.prefs.keyboard_shortcuts_enabled,
+            toggle_positions: Some(&self.toggle_positions),
             audio_quality: self.prefs.audio_quality,
             quality_menu_open: self.quality_menu_open,
             anim: self.anim,
@@ -4244,6 +4307,10 @@ impl ApplicationHandler<Event> for App {
                     && let Some(item) = self.play_queue.current_item()
                     && let TrackSource::YouTube { video_id, .. } = &item.source
                 {
+                    let live_pos = self.audio.snapshot().position_ns;
+                    if live_pos > 0 {
+                        self.prefs.position_ns = live_pos;
+                    }
                     self.stream_retry_offset += 1;
                     self.status = Some("Switching audio stream...".into());
                     self.backend.resolve_stream(
@@ -4574,6 +4641,24 @@ impl ApplicationHandler<Event> for App {
                 self.redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let over_volume = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| h.bounds.contains(self.cursor[0], self.cursor[1]))
+                    .is_some_and(|h| matches!(h.action, UiAction::Volume(_) | UiAction::ToggleMute));
+                if over_volume {
+                    let raw_y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => (p.y as f32) / 30.0,
+                    };
+                    if raw_y.abs() > 0.001 {
+                        let step = if raw_y > 0.0 { 0.05 } else { -0.05 };
+                        let next = (self.prefs.volume + step).clamp(0.0, 1.0);
+                        self.activate(UiAction::Volume(next));
+                    }
+                    return;
+                }
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => -y * 72.0,
                     MouseScrollDelta::PixelDelta(p) => -(p.y as f32) * 1.25,
@@ -4674,6 +4759,7 @@ impl ApplicationHandler<Event> for App {
         self.last_frame = now;
         let snap = self.audio.snapshot();
         self.sync_discord_and_tray(&snap);
+        let toggles_animating = self.sync_toggle_springs(dt);
         let playing = snap.playing;
         if self.scroll_spring.target > self.max_scroll_y {
             self.scroll_spring.set_target(self.max_scroll_y.max(0.0));
@@ -4771,6 +4857,7 @@ impl ApplicationHandler<Event> for App {
             || scroll_active
             || drawer_active
             || ui_animating
+            || toggles_animating
             || home_animating
             || dock_animating
             || collection_animating

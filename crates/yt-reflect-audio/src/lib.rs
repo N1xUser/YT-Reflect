@@ -229,6 +229,8 @@ impl Clock {
     fn restart(&self, position: u64, request: u64) -> u64 {
         self.fallback_position.store(position, Ordering::Relaxed);
         self.fallback_request.store(request, Ordering::Relaxed);
+        self.previous_request.store(0, Ordering::Relaxed);
+        self.handoff_time.store(0, Ordering::Relaxed);
         self.paused_time.store(VOID, Ordering::Relaxed);
         self.end_time.store(VOID, Ordering::Relaxed);
         self.buffering.store(false, Ordering::Relaxed);
@@ -910,24 +912,18 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
             let snapshot = clock.snapshot();
             output = None;
             if let Some(current) = &mut deck {
-                let result = open_output(Arc::clone(&clock), preferred_device.as_deref()).and_then(|opened| {
-                    let position = if snapshot.position_ns == 0 {
-                        current.decoder.seek(0)?
-                    } else {
-                        current.decoder.seek(snapshot.position_ns)?
-                    };
-                    let generation = clock.restart(position, current.track.request);
-                    current.reset(position, generation);
-                    if let Some(next) = &mut standby {
-                        if next.deck.frames == 0 || next.deck.decoder.seek(0).is_ok() {
-                            next.deck.reset(0, generation);
-                        } else {
-                            standby = None;
+                let result = open_output(Arc::clone(&clock), preferred_device.as_deref()).and_then(
+                    |opened| {
+                        let position = snapshot.position_ns;
+                        let generation = clock.restart(position, current.track.request);
+                        current.reset(position, generation);
+                        if let Some(next) = &mut standby {
+                            next.deck.generation = generation;
                         }
-                    }
-                    output = Some(opened);
-                    Ok(())
-                });
+                        output = Some(opened);
+                        Ok(())
+                    },
+                );
                 if let Err(message) = result {
                     deck = None;
                     clock.playing.store(false, Ordering::Release);

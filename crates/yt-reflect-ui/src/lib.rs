@@ -1086,7 +1086,7 @@ impl std::ops::Deref for SceneGlass {
 }
 
 pub const APP_NAME: &str = "Youtube Reflect";
-pub const APP_VERSION: &str = "1.1.0";
+pub const APP_VERSION: &str = "1.1.1";
 
 pub fn app_logo() -> ArtworkPixels {
     ArtworkPixels::decode_with_max(include_bytes!("../assets/yt-reflect.webp"), 96)
