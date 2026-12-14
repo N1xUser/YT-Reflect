@@ -685,12 +685,32 @@ pub fn toggle_action_key(action: &UiAction) -> Option<u64> {
 
 pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
     let hit = hits.iter().rev().find(|hit| hit.bounds.contains(x, y))?;
-    let r = match &hit.action {
+    match &hit.action {
         UiAction::PlayTrack { .. }
         | UiAction::PlayQueueTrack(_)
-        | UiAction::SetAudioQuality(_) => 14.0,
-        UiAction::OpenLibrarySection(_) | UiAction::OpenPlaylist(_) | UiAction::SelectTab(_)
-            if hit.bounds.h <= 64.0 => 14.0,
+        | UiAction::SetAudioQuality(_) => Some((hit.bounds, 14.0)),
+        UiAction::OpenCard { .. } | UiAction::PlayCard { .. } => {
+            if hit.bounds.w <= 44.0 && hit.bounds.h <= 44.0 {
+                Some((hit.bounds, hit.bounds.h * 0.5))
+            } else {
+                Some((hit.bounds.inset(-4.0), 20.0))
+            }
+        }
+        UiAction::SelectMood(_) => Some((hit.bounds.inset(-2.0), 16.0)),
+        UiAction::OpenLibrarySection(_) | UiAction::OpenPlaylist(_) | UiAction::SelectTab(_) => {
+            if hit.bounds.h <= 64.0 {
+                Some((hit.bounds, 14.0))
+            } else {
+                Some((hit.bounds.inset(-4.0), 20.0))
+            }
+        }
+        UiAction::OpenLocalFiles | UiAction::OpenLocalFolder | UiAction::ToggleNewPlaylist => {
+            if hit.bounds.h > 64.0 {
+                Some((hit.bounds.inset(-4.0), 20.0))
+            } else {
+                Some((hit.bounds, (hit.bounds.h * 0.5).clamp(12.0, 22.0)))
+            }
+        }
         UiAction::SelectHomeChip(_)
         | UiAction::SelectHomeAll
         | UiAction::SelectSettingsTab(_)
@@ -709,10 +729,11 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
         | UiAction::ResetEqFlat
         | UiAction::ToggleCrossfade
         | UiAction::SelectDolbyAtmosMode(_)
-        | UiAction::OpenSettingsTab(_) => (hit.bounds.h * 0.5).clamp(12.0, 22.0),
-        _ => return None,
-    };
-    Some((hit.bounds, r))
+        | UiAction::OpenSettingsTab(_) => {
+            Some((hit.bounds, (hit.bounds.h * 0.5).clamp(12.0, 22.0)))
+        }
+        _ => None,
+    }
 }
 
 pub fn volume_fraction(bounds: Rect, x: f32) -> f32 {
@@ -970,8 +991,7 @@ pub fn compose_ui(
             main_rect.y + 88.0 - state.scroll_y + rows * (card_w + 16.0)
         }
         Route::Tab(NavTab::Library) | Route::LibrarySection(_) => {
-            compose_library(scene, hits, main_rect, height, state, &pal);
-            main_rect.y + 1800.0 - state.scroll_y
+            compose_library(scene, hits, main_rect, height, state, &pal)
         }
         Route::Tab(NavTab::Search) => compose_search(scene, hits, main_rect, height, state, &pal),
         Route::Artist => {
@@ -2556,20 +2576,68 @@ fn is_card_hovered(state: &UiViewState, bounds: Rect, action: &UiAction) -> bool
 fn begin_card_hover(scene: &mut Scene, bounds: Rect, hovered: bool, state: &UiViewState) -> Layer {
     let previous = scene.layer();
     if hovered {
-        scene.glass_styled(Glass {
-            bounds: bounds.inset(-4.0),
-            radius: 20.0,
-            tint: color(state.glass_config.surface_tint, 0.34),
-            lens: 14.0,
-            rim: 0.26,
-            saturation: 1.50,
-            aberration: 0.04,
-            shadow: 0.16,
-            is_side_panel: false,
-        });
+        if state.anim.hover_alpha.value <= 0.02 {
+            scene.glass_styled(Glass {
+                bounds: bounds.inset(-4.0),
+                radius: 20.0,
+                tint: color(state.glass_config.surface_tint, 0.34),
+                lens: 14.0,
+                rim: 0.26,
+                saturation: 1.50,
+                aberration: 0.04,
+                shadow: 0.16,
+                is_side_panel: false,
+            });
+        }
         scene.set_layer(Layer::Overlay);
     }
     previous
+}
+
+#[expect(clippy::too_many_arguments)]
+fn compose_track_grid(
+    scene: &mut Scene,
+    hits: &mut Vec<Hit>,
+    x0: f32,
+    y0: f32,
+    inner_w: f32,
+    viewport_h: f32,
+    tracks: &[UiTrack],
+    state: &UiViewState,
+    pal: &Palette,
+) -> f32 {
+    let rh = 58.0;
+    let row_step = rh + 6.0;
+    let cols = if inner_w >= 960.0 { 2 } else { 1 };
+    let gap = 18.0;
+    let col_w = if cols == 2 {
+        (inner_w - gap) * 0.5
+    } else {
+        inner_w
+    };
+    for (idx, track) in tracks.iter().enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let rx = x0 + col as f32 * (col_w + gap);
+        let ry = y0 + row as f32 * row_step;
+        if ry + rh >= -20.0 && ry <= viewport_h + 20.0 {
+            compose_track_row(
+                scene,
+                hits,
+                Rect::new(rx, ry, col_w, rh),
+                track,
+                state.playback.title == track.title && !track.title.is_empty(),
+                UiAction::PlayTrack {
+                    id: track.id.clone(),
+                    index: idx,
+                },
+                &state.hover,
+                pal,
+            );
+        }
+    }
+    let rows = tracks.len().div_ceil(cols);
+    y0 + rows as f32 * row_step
 }
 
 fn compose_library(
@@ -2579,7 +2647,7 @@ fn compose_library(
     viewport_h: f32,
     state: &UiViewState,
     pal: &Palette,
-) {
+) -> f32 {
     let pad = 16.0;
     let x0 = area.x + pad;
     let inner_w = (area.w - pad * 2.0).max(200.0);
@@ -2690,26 +2758,10 @@ fn compose_library(
                         "No recently played tracks yet.",
                     );
                 }
-                for (idx, track) in list.iter().enumerate() {
-                    let rh = 58.0;
-                    if y + rh >= -20.0 && y <= viewport_h + 20.0 {
-                        compose_track_row(
-                            scene,
-                            hits,
-                            Rect::new(x0, y, inner_w, rh),
-                            track,
-                            state.playback.title == track.title && !track.title.is_empty(),
-                            UiAction::PlayTrack {
-                                id: track.id.clone(),
-                                index: idx,
-                            },
-                            &state.hover,
-                            pal,
-                        );
-                    }
-                    y += rh + 6.0;
-                }
-                return;
+                y = compose_track_grid(
+                    scene, hits, x0, y, inner_w, viewport_h, list, state, pal,
+                );
+                return y + 24.0;
             }
             LibraryFilter::LikedSongs => {
                 if state.liked_tracks.is_empty() {
@@ -2722,26 +2774,42 @@ fn compose_library(
                         "Like songs or sign in with Google to see your Liked Songs.",
                     );
                 }
-                for (idx, track) in state.liked_tracks.iter().enumerate() {
-                    let rh = 58.0;
-                    if y + rh >= -20.0 && y <= viewport_h + 20.0 {
-                        compose_track_row(
-                            scene,
-                            hits,
-                            Rect::new(x0, y, inner_w, rh),
-                            track,
-                            state.playback.title == track.title && !track.title.is_empty(),
-                            UiAction::PlayTrack {
-                                id: track.id.clone(),
-                                index: idx,
-                            },
-                            &state.hover,
-                            pal,
-                        );
-                    }
-                    y += rh + 6.0;
+                y = compose_track_grid(
+                    scene,
+                    hits,
+                    x0,
+                    y,
+                    inner_w,
+                    viewport_h,
+                    state.liked_tracks,
+                    state,
+                    pal,
+                );
+                return y + 24.0;
+            }
+            LibraryFilter::Downloaded => {
+                if state.library_tracks.is_empty() {
+                    scene.text_styled(
+                        Rect::new(x0, y + 10.0, inner_w, 22.0),
+                        15.0,
+                        TextWeight::Regular,
+                        TextAlign::Left,
+                        pal.text_secondary,
+                        "Open local audio files or a folder to populate Downloaded.",
+                    );
                 }
-                return;
+                y = compose_track_grid(
+                    scene,
+                    hits,
+                    x0,
+                    y,
+                    inner_w,
+                    viewport_h,
+                    &state.library_tracks,
+                    state,
+                    pal,
+                );
+                return y + 24.0;
             }
             LibraryFilter::Artists => {
                 if state.library_artists.is_empty() {
@@ -2753,8 +2821,9 @@ fn compose_library(
                         pal.text_secondary,
                         "Sign in with Google or browse artists to populate this section.",
                     );
+                    return y + 60.0;
                 } else {
-                    compose_card_grid(
+                    return compose_card_grid(
                         scene,
                         hits,
                         x0,
@@ -2764,9 +2833,8 @@ fn compose_library(
                         state.library_artists,
                         state,
                         pal,
-                    );
+                    ) + 24.0;
                 }
-                return;
             }
             LibraryFilter::Albums => {
                 if state.library_albums.is_empty() {
@@ -2778,8 +2846,9 @@ fn compose_library(
                         pal.text_secondary,
                         "Sign in with Google or save albums to populate this section.",
                     );
+                    return y + 60.0;
                 } else {
-                    compose_card_grid(
+                    return compose_card_grid(
                         scene,
                         hits,
                         x0,
@@ -2789,9 +2858,8 @@ fn compose_library(
                         state.library_albums,
                         state,
                         pal,
-                    );
+                    ) + 24.0;
                 }
-                return;
             }
             _ => {}
         }
@@ -2979,36 +3047,31 @@ fn compose_library(
     }
 
     y = max_y + 28.0;
-    if !state.library_tracks.is_empty() && y < viewport_h + 40.0 {
-        scene.text_styled(
-            Rect::new(x0, y, inner_w, 26.0),
-            20.0,
-            TextWeight::Bold,
-            TextAlign::Left,
-            pal.text_primary,
-            "Songs",
-        );
-        y += 34.0;
-        for (idx, track) in state.library_tracks.iter().enumerate() {
-            let rh = 58.0;
-            if y + rh >= -20.0 && y <= viewport_h + 20.0 {
-                compose_track_row(
-                    scene,
-                    hits,
-                    Rect::new(x0, y, inner_w, rh),
-                    track,
-                    state.playback.title == track.title && !track.title.is_empty(),
-                    UiAction::PlayTrack {
-                        id: track.id.clone(),
-                        index: idx,
-                    },
-                    &state.hover,
-                    pal,
-                );
-            }
-            y += rh + 6.0;
+    if !state.library_tracks.is_empty() {
+        if y < viewport_h + 40.0 {
+            scene.text_styled(
+                Rect::new(x0, y, inner_w, 26.0),
+                20.0,
+                TextWeight::Bold,
+                TextAlign::Left,
+                pal.text_primary,
+                "Songs",
+            );
         }
+        y += 34.0;
+        y = compose_track_grid(
+            scene,
+            hits,
+            x0,
+            y,
+            inner_w,
+            viewport_h,
+            &state.library_tracks,
+            state,
+            pal,
+        );
     }
+    y + 24.0
 }
 
 fn compose_radio(
@@ -3070,6 +3133,12 @@ fn compose_radio(
             continue;
         }
         let rect = Rect::new(cx, cy, card_w, card_w);
+        let play_action = UiAction::PlayCard {
+            kind: card.kind,
+            id: card.id.clone(),
+        };
+        let hovered = is_card_hovered(state, rect, &play_action);
+        let layer = begin_card_hover(scene, rect, hovered, state);
         scene.image(rect, 18.0, card.image);
         scene.solid(
             Rect::new(cx, cy + card_w - 60.0, card_w, 60.0),
@@ -3079,10 +3148,6 @@ fn compose_radio(
         let badge_l = Rect::new(cx + 12.0, cy + 12.0, 32.0, 32.0);
         scene.solid(badge_l, 16.0, color(0x0D1018, 0.70));
         scene.icon(badge_l.inset(7.0), Icon::Radio, pal.white);
-        let play_action = UiAction::PlayCard {
-            kind: card.kind,
-            id: card.id.clone(),
-        };
         let play_r = Rect::new(cx + card_w - 46.0, cy + 12.0, 34.0, 34.0);
         scene.solid(
             play_r,
@@ -3110,6 +3175,7 @@ fn compose_radio(
             pal.text_secondary,
             &card.subtitle,
         );
+        scene.set_layer(layer);
         hits.push(Hit {
             bounds: rect,
             action: play_action,
@@ -3707,25 +3773,17 @@ fn compose_collection(
     });
 
     y += art_s + 28.0;
-    for (idx, track) in col.tracks.iter().enumerate() {
-        let rh = 58.0;
-        if y + rh >= -20.0 && y <= viewport_h + 20.0 {
-            compose_track_row(
-                scene,
-                hits,
-                Rect::new(x0, y, inner_w, rh),
-                track,
-                state.playback.title == track.title && !track.title.is_empty(),
-                UiAction::PlayTrack {
-                    id: track.id.clone(),
-                    index: idx,
-                },
-                &state.hover,
-                pal,
-            );
-        }
-        y += rh + 6.0;
-    }
+    y = compose_track_grid(
+        scene,
+        hits,
+        x0,
+        y,
+        inner_w,
+        viewport_h,
+        &col.tracks,
+        state,
+        pal,
+    );
     if state.has_more || state.loading_more {
         y += 10.0;
         if y + 40.0 >= -20.0 && y <= viewport_h + 40.0 {
