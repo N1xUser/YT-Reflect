@@ -1,7 +1,7 @@
 <div align="center">
   <img src="crates/yt-reflect-ui/assets/yt-reflect.webp" alt="Youtube Reflect Logo" width="88" height="88" />
   <h1>Youtube Reflect</h1>
-  <p><strong>Beta 1.0.0</strong> — A fast, native desktop YouTube Music player with a Liquid Glass interface, synced lyrics, and built-in 10-band equalizer.</p>
+  <p><strong>Version 1.1.0</strong> — A fast, native desktop YouTube Music player with a Liquid Glass interface, synced lyrics, Dolby Atmos spatial audio (JOCForge), audio normalization, Discord Rich Presence, and built-in 10-band equalizer.</p>
   <p>Built from the ground up in Rust for Windows and Linux — no Electron, no browser overhead.</p>
 </div>
 
@@ -21,9 +21,10 @@ Instead of wrapping a web page in a heavy browser, Youtube Reflect renders its e
 - **Full YouTube Music Browsing**: Explore Home recommendations, mood filters (`Relax`, `Energize`, `Focus`, `Workout`, and more), Radio mixes, Moods & Genres, and rich live Search that combines songs, videos, artists, albums, and playlists in parallel.
 - **Immersive Now Playing**: Switch between five customizable player layouts (`Square Artwork`, `Apple Music V2`, `Full Bleed`, `Vinyl Disc`, and `Compact`), enjoy blurred artwork backdrops, and follow along with synced lyrics.
 - **Customizable Liquid Glass Look**: Fine-tune blur radius, refraction, vibrancy, tint opacity, rim thickness, frost grain, and background modes in real time with a live preview.
-- **Built-In Sound Shaping**: Adjust a 10-band equalizer with instant presets (`Flat`, `Bass`, `Vocal`, `Treble`), configure gapless playback or crossfade, and choose your preferred streaming audio quality.
+- **Built-In Sound Shaping**: Adjust a 10-band equalizer with instant presets (`Flat`, `Bass`, `Vocal`, `Treble`), enable real-time **Audio Normalization (-14 LUFS)** with BS.1770 K-weighted loudness metering and soft true-peak limiting, toggle the **Dolby Atmos Spatial Audio** engine powered by **JOCForge** (`jocforge-domain`), enjoy a **perceptual logarithmic volume curve** (-40 dB taper) for accurate low-to-high volume control, select a dedicated audio output device, configure gapless playback or crossfade, and choose your preferred streaming audio quality.
+- **Discord Integration**: Toggle native **Discord Rich Presence** (`Listening` status with track title, artist, album artwork, live timestamps, and YouTube Music link) directly from **Settings > Discord**, and enable **Disable music during Discord streams** to automatically mute music when a Discord screen share or Go Live stream is detected (plus output device routing for private listening while streaming).
 - **Local Music Support**: Drag and drop local audio files or scan folders directly into your playback queue (FLAC, MP3, AAC, Opus, WAV, ALAC, Vorbis).
-- **Native OS Integration**: Works with system media keys, desktop media overlays on Windows and Linux, and background system tray playback on Windows (closing the window minimizes to the tray; right-click the tray icon and choose `Exit` to quit completely).
+- **Native OS Integration**: Works with system media keys, desktop media overlays on Windows and Linux, and background system tray playback controls on Windows (right-click the tray icon to `Play`/`Pause`, `Next Track`, `Previous Track`, `Open Youtube Reflect`, or `Exit`, with dynamic track tooltip updates).
 
 ---
 

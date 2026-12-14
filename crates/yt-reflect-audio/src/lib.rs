@@ -1,5 +1,7 @@
+mod atmos;
 mod decode;
 mod eq;
+mod normalize;
 mod opus;
 mod live;
 pub use live::ffmpeg;
@@ -55,8 +57,45 @@ enum Command {
         cancel: Arc<AtomicBool>,
     },
     Equalizer([f32; 10]),
+    Normalization(bool),
+    DolbyAtmos(bool),
+    OutputDevice(Option<String>),
     Stop,
     Wake,
+}
+
+pub fn perceptual_volume_gain(slider: f32) -> f32 {
+    if !slider.is_finite() || slider <= 0.0 {
+        return 0.0;
+    }
+    if slider >= 1.0 {
+        return 1.0;
+    }
+    const DB_RANGE: f32 = 40.0;
+    const KNEE: f32 = 0.05;
+    if slider < KNEE {
+        let knee_gain = 10.0_f32.powf(((KNEE - 1.0) * DB_RANGE) / 20.0);
+        (slider / KNEE) * knee_gain
+    } else {
+        10.0_f32.powf(((slider - 1.0) * DB_RANGE) / 20.0)
+    }
+}
+
+pub fn list_output_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for device in devices {
+        if let Ok(name) = device.name()
+            && !name.trim().is_empty()
+            && !names.iter().any(|existing| existing == &name)
+        {
+            names.push(name);
+        }
+    }
+    names
 }
 
 pub struct Audio {
@@ -110,6 +149,7 @@ struct Clock {
     published_generation: AtomicU64,
     volume: AtomicU32,
     muted: AtomicBool,
+    stream_muted: AtomicBool,
     playing: AtomicBool,
     buffering: AtomicBool,
     io_buffering: Arc<AtomicBool>,
@@ -149,6 +189,7 @@ impl Clock {
             published_generation: AtomicU64::new(VOID),
             volume: AtomicU32::new(0.8_f32.to_bits()),
             muted: AtomicBool::new(false),
+            stream_muted: AtomicBool::new(false),
             playing: AtomicBool::new(false),
             buffering: AtomicBool::new(false),
             io_buffering: Arc::new(AtomicBool::new(false)),
@@ -401,6 +442,14 @@ impl Audio {
         self.clock.muted.store(muted, Ordering::Release);
     }
 
+    pub fn set_stream_muted(&self, muted: bool) {
+        self.clock.stream_muted.store(muted, Ordering::Release);
+    }
+
+    pub fn is_stream_muted(&self) -> bool {
+        self.clock.stream_muted.load(Ordering::Acquire)
+    }
+
     pub fn is_muted(&self) -> bool {
         self.clock.muted.load(Ordering::Acquire)
     }
@@ -426,6 +475,18 @@ impl Audio {
             }
         });
         self.send(Command::Equalizer(gains))
+    }
+
+    pub fn set_normalization(&self, enabled: bool) -> bool {
+        self.send(Command::Normalization(enabled))
+    }
+
+    pub fn set_dolby_atmos(&self, enabled: bool) -> bool {
+        self.send(Command::DolbyAtmos(enabled))
+    }
+
+    pub fn set_output_device(&self, device_name: Option<String>) -> bool {
+        self.send(Command::OutputDevice(device_name))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -659,6 +720,11 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
     let mut request = 0;
     let mut equalizer = eq::Equalizer::default();
     let mut gains = [0.0; 10];
+    let mut normalizer = normalize::LoudnessNormalizer::default();
+    let mut normalization_enabled = false;
+    let mut atmos = atmos::DolbyAtmosEngine::default();
+    let mut atmos_enabled = false;
+    let mut preferred_device: Option<String> = None;
     loop {
         let event = if output.is_some() {
             let interval = if clock.playing.load(Ordering::Acquire) {
@@ -696,6 +762,8 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                     let generation = clock.restart(0, request);
                     clock.set_fallback_telemetry(AudioCodec::Unknown, 0, 0);
                     equalizer.clear_history();
+                    normalizer.reset();
+                    atmos.reset();
                     let result = open_input(&source, Arc::clone(&clock.io_buffering), cancel)
                         .and_then(|(mut decoder, info)| {
                             let clamped = position_ns.min(info.duration_ns.unwrap_or(VOID));
@@ -705,7 +773,10 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                                 0
                             };
                             if output.is_none() {
-                                output = Some(open_output(Arc::clone(&clock))?);
+                                output = Some(open_output(
+                                    Arc::clone(&clock),
+                                    preferred_device.as_deref(),
+                                )?);
                             }
                             let bitrate = info.bitrate_kbps.unwrap_or(0);
                             clock
@@ -791,6 +862,8 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                                 let generation = clock.restart(actual, request);
                                 deck.reset(actual, generation);
                                 equalizer.clear_history();
+                                normalizer.reset();
+                                atmos.reset();
                                 if let Some(next) = &mut standby {
                                     if next.deck.frames == 0 || next.deck.decoder.seek(0).is_ok() {
                                         next.deck.reset(0, generation);
@@ -811,8 +884,20 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                     clock.set_fallback_telemetry(AudioCodec::Unknown, 0, 0);
                     clock.restart(0, 0);
                     equalizer.clear_history();
+                    normalizer.reset();
+                    atmos.reset();
                 }
                 Command::Equalizer(value) => gains = value,
+                Command::Normalization(enabled) => normalization_enabled = enabled,
+                Command::DolbyAtmos(enabled) => atmos_enabled = enabled,
+                Command::OutputDevice(device_name) => {
+                    if preferred_device != device_name {
+                        preferred_device = device_name;
+                        if output.is_some() {
+                            clock.device_lost.store(true, Ordering::Release);
+                        }
+                    }
+                }
                 Command::Wake => {}
             }
         }
@@ -820,7 +905,7 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
             let snapshot = clock.snapshot();
             output = None;
             if let Some(current) = &mut deck {
-                let result = open_output(Arc::clone(&clock)).and_then(|opened| {
+                let result = open_output(Arc::clone(&clock), preferred_device.as_deref()).and_then(|opened| {
                     let position = if snapshot.position_ns == 0 {
                         current.decoder.seek(0)?
                     } else {
@@ -847,6 +932,8 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
         }
         if let (Some(output), Some(deck)) = (&mut output, &mut deck) {
             equalizer.update(output.rate, gains);
+            atmos.configure(output.rate, atmos_enabled);
+            normalizer.configure(output.rate, normalization_enabled);
             let frames = output.producer.slots();
             for _ in 0..frames {
                 if deck.done {
@@ -854,7 +941,11 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                 }
                 match next_mixed(deck, &mut standby, output.rate) {
                     Ok(mut frame) => {
-                        frame.stereo = frame.stereo.map(|pcm| equalizer.run(pcm));
+                        frame.stereo = frame.stereo.map(|pcm| {
+                            let eqed = equalizer.run(pcm);
+                            let spatial = atmos.run(eqed);
+                            normalizer.run(spatial)
+                        });
                         if output.producer.push(frame).is_err() {
                             break;
                         }
@@ -889,10 +980,15 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
     }
 }
 
-fn open_output(clock: Arc<Clock>) -> Result<Output, String> {
+fn open_output(clock: Arc<Clock>, preferred_device: Option<&str>) -> Result<Output, String> {
     let host = cpal::default_host();
-    let device = host
-        .default_output_device()
+    let device = preferred_device
+        .and_then(|target| {
+            host.output_devices().ok().and_then(|mut list| {
+                list.find(|dev| dev.name().ok().as_deref() == Some(target))
+            })
+        })
+        .or_else(|| host.default_output_device())
         .ok_or("No default audio device")?;
     let config = device
         .default_output_config()
@@ -936,7 +1032,8 @@ fn stream<S: SizedSample + FromSample<f32>>(
             move |data: &mut [S], info: &OutputCallbackInfo| {
                 let generation = clock.generation.load(Ordering::Acquire);
                 let playing = clock.playing.load(Ordering::Acquire);
-                let muted = clock.muted.load(Ordering::Relaxed);
+                let muted = clock.muted.load(Ordering::Relaxed)
+                    || clock.stream_muted.load(Ordering::Relaxed);
                 let time = info.timestamp();
                 let delay = time
                     .playback
@@ -947,7 +1044,7 @@ fn stream<S: SizedSample + FromSample<f32>>(
                 let target = if muted {
                     0.0
                 } else {
-                    f32::from_bits(clock.volume.load(Ordering::Relaxed))
+                    perceptual_volume_gain(f32::from_bits(clock.volume.load(Ordering::Relaxed)))
                 };
                 let mut first = None;
                 let mut last = None;
@@ -1153,6 +1250,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(flac.format_badge(), "FLAC 44.1kHz");
+    }
+
+    #[test]
+    fn perceptual_volume_curve_is_monotonic_and_logarithmic() {
+        assert_eq!(perceptual_volume_gain(0.0), 0.0);
+        assert_eq!(perceptual_volume_gain(1.0), 1.0);
+        let g25 = perceptual_volume_gain(0.25);
+        let g50 = perceptual_volume_gain(0.50);
+        let g75 = perceptual_volume_gain(0.75);
+        assert!(g25 > 0.01 && g25 < 0.06);
+        assert!((g50 - 0.10).abs() < 0.01);
+        assert!((g75 - 0.316).abs() < 0.02);
+        assert!(g25 < g50 && g50 < g75 && g75 < 1.0);
     }
 
     #[test]

@@ -313,6 +313,18 @@ pub struct UiEqState {
     pub preset_labels: Vec<String>,
     pub gains: [f32; 10],
     pub crossfade_ms: u64,
+    pub normalization_enabled: bool,
+    pub dolby_atmos_enabled: bool,
+    pub output_devices: Vec<String>,
+    pub selected_output_device: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UiDiscordState {
+    pub rpc_enabled: bool,
+    pub rpc_status: String,
+    pub mute_on_stream: bool,
+    pub stream_detected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -387,6 +399,7 @@ pub struct UiViewState<'a> {
     pub lyrics: &'a [UiLyricLine],
     pub playback: UiPlayback,
     pub eq: UiEqState,
+    pub discord: UiDiscordState,
     pub context_menu: Option<UiContextMenu>,
     pub glass_config: GlassConfig,
     pub background_config: AppBackgroundConfig,
@@ -461,6 +474,7 @@ impl Default for UiViewState<'_> {
             lyrics: &[],
             playback: UiPlayback::default(),
             eq: UiEqState::default(),
+            discord: UiDiscordState::default(),
             context_menu: None,
             glass_config: GlassConfig::default(),
             background_config: AppBackgroundConfig::default(),
@@ -529,6 +543,12 @@ pub enum UiAction {
     ToggleStarArtist,
     ToggleRepeat,
     ToggleCrossfade,
+    ToggleAudioNormalization,
+    ToggleDolbyAtmos,
+    SelectAudioOutputDevice(Option<String>),
+    RefreshAudioOutputDevices,
+    ToggleDiscordRpc,
+    ToggleDiscordMuteOnStream,
     ToggleEqEnabled,
     ResetEqFlat,
     SetEqBand {
@@ -650,6 +670,8 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
         | UiAction::LoadMore
         | UiAction::ResetEqFlat
         | UiAction::ToggleCrossfade
+        | UiAction::SelectAudioOutputDevice(_)
+        | UiAction::RefreshAudioOutputDevices
         | UiAction::OpenSettingsTab(_) => (hit.bounds.h * 0.5).clamp(12.0, 22.0),
         _ => return None,
     };
@@ -3851,6 +3873,9 @@ fn compose_settings(
         SettingsTab::Equalizer => {
             compose_settings_equalizer(scene, hits, x0, y, inner_w, viewport_h, state, pal)
         }
+        SettingsTab::Discord => {
+            compose_settings_discord(scene, hits, x0, y, inner_w, viewport_h, state, pal)
+        }
     }
 }
 
@@ -4770,6 +4795,45 @@ fn compose_settings_equalizer(
     pal: &Palette,
 ) -> f32 {
     let max_w = inner_w.min(680.0);
+
+    if y + 24.0 >= -20.0 && y <= viewport_h + 40.0 {
+        scene.text_styled(
+            Rect::new(x0, y, max_w, 20.0),
+            14.0,
+            TextWeight::Bold,
+            TextAlign::Left,
+            pal.text_secondary,
+            "Audio Enhancements",
+        );
+    }
+    y += 28.0;
+
+    if y + 48.0 >= -20.0 && y <= viewport_h + 40.0 {
+        compose_toggle_row(
+            scene,
+            hits,
+            Rect::new(x0, y, max_w, 44.0),
+            "Audio Normalization (-14 LUFS)",
+            state.eq.normalization_enabled,
+            UiAction::ToggleAudioNormalization,
+            pal,
+        );
+    }
+    y += 52.0;
+
+    if y + 48.0 >= -20.0 && y <= viewport_h + 40.0 {
+        compose_toggle_row(
+            scene,
+            hits,
+            Rect::new(x0, y, max_w, 44.0),
+            "Dolby Atmos Spatial Audio (JOCForge)",
+            state.eq.dolby_atmos_enabled,
+            UiAction::ToggleDolbyAtmos,
+            pal,
+        );
+    }
+    y += 60.0;
+
     if y + 48.0 >= -20.0 && y <= viewport_h + 40.0 {
         compose_toggle_row(
             scene,
@@ -4947,7 +5011,201 @@ fn compose_settings_equalizer(
         }
         qx += qw + 8.0;
     }
-    y + 54.0
+    y += 54.0;
+
+    y = compose_output_device_picker(scene, hits, x0, y, max_w, viewport_h, state, pal);
+    y + 24.0
+}
+
+fn compose_output_device_picker(
+    scene: &mut Scene,
+    hits: &mut Vec<Hit>,
+    x0: f32,
+    mut y: f32,
+    max_w: f32,
+    viewport_h: f32,
+    state: &UiViewState,
+    pal: &Palette,
+) -> f32 {
+    if y + 36.0 >= -20.0 && y <= viewport_h + 40.0 {
+        scene.text_styled(
+            Rect::new(x0, y + 6.0, max_w - 110.0, 20.0),
+            14.0,
+            TextWeight::Bold,
+            TextAlign::Left,
+            pal.text_secondary,
+            "Audio Output Device",
+        );
+        pill_button_base(
+            scene,
+            hits,
+            Rect::new(x0 + max_w - 96.0, y, 96.0, 30.0),
+            "Refresh",
+            UiAction::RefreshAudioOutputDevices,
+            false,
+            &state.hover,
+            pal,
+        );
+    }
+    y += 38.0;
+
+    let mut dx = x0;
+    let default_w = 138.0;
+    if y + 36.0 >= -20.0 && y <= viewport_h + 40.0 {
+        pill_button_base(
+            scene,
+            hits,
+            Rect::new(dx, y, default_w, 34.0),
+            "System Default",
+            UiAction::SelectAudioOutputDevice(None),
+            state.eq.selected_output_device.is_none(),
+            &state.hover,
+            pal,
+        );
+    }
+    dx += default_w + 8.0;
+
+    for device in &state.eq.output_devices {
+        let short_label = if device.chars().count() > 36 {
+            let mut s: String = device.chars().take(33).collect();
+            s.push_str("...");
+            s
+        } else {
+            device.clone()
+        };
+        let dw = (short_label.len() as f32 * 7.4 + 26.0).clamp(110.0, max_w);
+        if dx + dw > x0 + max_w && dx > x0 {
+            dx = x0;
+            y += 42.0;
+        }
+        if y + 36.0 >= -20.0 && y <= viewport_h + 40.0 {
+            let selected = state.eq.selected_output_device.as_deref() == Some(device.as_str());
+            pill_button_base(
+                scene,
+                hits,
+                Rect::new(dx, y, dw, 34.0),
+                &short_label,
+                UiAction::SelectAudioOutputDevice(Some(device.clone())),
+                selected,
+                &state.hover,
+                pal,
+            );
+        }
+        dx += dw + 8.0;
+    }
+    y + 46.0
+}
+
+fn compose_settings_discord(
+    scene: &mut Scene,
+    hits: &mut Vec<Hit>,
+    x0: f32,
+    mut y: f32,
+    inner_w: f32,
+    viewport_h: f32,
+    state: &UiViewState,
+    pal: &Palette,
+) -> f32 {
+    let max_w = inner_w.min(680.0);
+
+    if y + 96.0 >= -20.0 && y <= viewport_h + 40.0 {
+        let card = Rect::new(x0, y, max_w, 86.0);
+        scene.solid(card, 16.0, pal.surface);
+        scene.text_styled(
+            Rect::new(card.x + 18.0, card.y + 16.0, card.w - 36.0, 22.0),
+            16.0,
+            TextWeight::Bold,
+            TextAlign::Left,
+            pal.text_primary,
+            "Discord Integration",
+        );
+        let status_text = if state.discord.rpc_status.is_empty() {
+            if state.discord.rpc_enabled {
+                "Rich Presence: Waiting for Discord"
+            } else {
+                "Rich Presence: Disabled"
+            }
+        } else {
+            state.discord.rpc_status.as_str()
+        };
+        scene.text_styled(
+            Rect::new(card.x + 18.0, card.y + 44.0, card.w - 36.0, 20.0),
+            13.5,
+            TextWeight::Regular,
+            TextAlign::Left,
+            if state.discord.rpc_enabled {
+                pal.accent
+            } else {
+                pal.text_secondary
+            },
+            status_text,
+        );
+    }
+    y += 102.0;
+
+    if y + 48.0 >= -20.0 && y <= viewport_h + 40.0 {
+        compose_toggle_row(
+            scene,
+            hits,
+            Rect::new(x0, y, max_w, 44.0),
+            "Enable Discord Rich Presence",
+            state.discord.rpc_enabled,
+            UiAction::ToggleDiscordRpc,
+            pal,
+        );
+    }
+    y += 56.0;
+
+    if y + 48.0 >= -20.0 && y <= viewport_h + 40.0 {
+        compose_toggle_row(
+            scene,
+            hits,
+            Rect::new(x0, y, max_w, 44.0),
+            "Disable music during Discord streams",
+            state.discord.mute_on_stream,
+            UiAction::ToggleDiscordMuteOnStream,
+            pal,
+        );
+    }
+    y += 52.0;
+
+    if y + 44.0 >= -20.0 && y <= viewport_h + 40.0 {
+        let stream_note = if !state.discord.mute_on_stream {
+            "Automatically mutes YT-Reflect while a Discord screen share or Go Live stream is active."
+        } else if state.discord.stream_detected {
+            "Active Discord stream detected: music output is currently muted."
+        } else {
+            "Stream privacy active: monitoring Discord for active screen shares."
+        };
+        scene.text_styled(
+            Rect::new(x0 + 4.0, y, max_w - 8.0, 36.0),
+            13.0,
+            TextWeight::Regular,
+            TextAlign::Left,
+            if state.discord.stream_detected {
+                pal.accent
+            } else {
+                pal.text_secondary
+            },
+            stream_note,
+        );
+    }
+    y += 48.0;
+
+    if y + 36.0 >= -20.0 && y <= viewport_h + 40.0 {
+        scene.text_styled(
+            Rect::new(x0 + 4.0, y, max_w - 8.0, 34.0),
+            12.5,
+            TextWeight::Regular,
+            TextAlign::Left,
+            pal.text_dim,
+            "Tip: To keep listening privately while streaming, select a secondary output device below that Discord does not capture.",
+        );
+    }
+    y += 42.0;
+
+    y = compose_output_device_picker(scene, hits, x0, y, max_w, viewport_h, state, pal);
+    y + 24.0
 }
 
 fn compose_toggle_row(

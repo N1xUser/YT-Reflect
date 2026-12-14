@@ -1,11 +1,11 @@
 [workspace]
 members = ["apps/yt-reflect-desktop", "crates/yt-reflect-audio", "crates/yt-reflect-domain", "crates/yt-reflect-ui"]
 default-members = ["apps/yt-reflect-desktop"]
-exclude = ["vendor/fontdue"]
+exclude = ["vendor/fontdue", "vendor/jocforge-domain"]
 resolver = "3"
 
 [workspace.package]
-version = "1.0.1-beta.1"
+version = "1.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 

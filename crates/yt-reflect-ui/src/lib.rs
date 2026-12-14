@@ -813,16 +813,18 @@ pub enum SettingsTab {
     Background,
     PlayerLyrics,
     Equalizer,
+    Discord,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Account,
         Self::LiquidGlass,
         Self::Graphics,
         Self::Background,
         Self::PlayerLyrics,
         Self::Equalizer,
+        Self::Discord,
         Self::Debug,
     ];
 
@@ -835,6 +837,7 @@ impl SettingsTab {
             Self::Background => "Background",
             Self::PlayerLyrics => "Player & Lyrics",
             Self::Equalizer => "Equalizer",
+            Self::Discord => "Discord",
         }
     }
 }
@@ -1083,7 +1086,7 @@ impl std::ops::Deref for SceneGlass {
 }
 
 pub const APP_NAME: &str = "Youtube Reflect";
-pub const APP_VERSION: &str = "Beta 1.0.0";
+pub const APP_VERSION: &str = "1.1.0";
 
 pub fn app_logo() -> ArtworkPixels {
     ArtworkPixels::decode_with_max(include_bytes!("../assets/yt-reflect.webp"), 96)

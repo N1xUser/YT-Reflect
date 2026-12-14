@@ -5,6 +5,8 @@ mod auth_store;
 mod backend;
 mod clipboard;
 mod diagnostics;
+mod discord;
+mod discord_stream;
 mod google_auth;
 #[cfg(feature = "memory-profile")]
 mod memory_profile;
@@ -35,7 +37,8 @@ use yt_reflect_domain::equalizer::EqualizerPreset;
 use yt_reflect_domain::lyrics::Lyrics;
 use yt_reflect_ui::ui::{
     DrawerTab, Hit, LibraryFilter, NavTab, NowPlayingMode, Route, SearchFilterTab, UiAccountState,
-    UiAction, UiArtistDetail, UiBrowsePage, UiCard, UiCollectionDetail, UiContextMenu, UiEqState,
+    UiAction, UiArtistDetail, UiBrowsePage, UiCard, UiCollectionDetail, UiContextMenu,
+    UiDiscordState, UiEqState,
     UiItemKind, UiLyricLine, UiMoodCard, UiPlayback, UiPlaylistRef, UiSearchPage, UiShelf,
     UiTrack, UiViewState, compose_ui, hit_at, hover_target_at, same_target,
 };
@@ -72,6 +75,7 @@ enum Event {
     Audio(yt_reflect_audio::Event),
     System(souvlaki::MediaControlEvent),
     Tray(tray::TrayAction),
+    DiscordStreamChanged(bool),
     Backend(Box<BackendEvent>),
     Artwork(ArtworkLoaded),
     VideoReady,
@@ -395,6 +399,11 @@ struct App {
     stream_retry_offset: usize,
     last_lyric_idx: Option<usize>,
     last_frame: Instant,
+    discord_rpc: discord::DiscordRpc,
+    discord_stream: discord_stream::DiscordStreamWatcher,
+    output_devices: Vec<String>,
+    last_discord_key: Option<(String, bool, u64)>,
+    last_discord_update: Instant,
     drag_slider: Option<(Rect, UiAction)>,
     home_feed: Option<HomeFeed>,
     home_chips: Vec<String>,
@@ -522,6 +531,19 @@ impl App {
             [0.0; 10]
         };
         let _ = audio.equalizer(initial_eq);
+        let _ = audio.set_normalization(prefs.audio_normalization);
+        let _ = audio.set_dolby_atmos(prefs.dolby_atmos);
+        if prefs.audio_output_device.is_some() {
+            let _ = audio.set_output_device(prefs.audio_output_device.clone());
+        }
+        let discord_rpc =
+            discord::DiscordRpc::spawn(prefs.discord_rpc_enabled, prefs.discord_client_id.clone());
+        let stream_proxy = proxy.clone();
+        let discord_stream =
+            discord_stream::DiscordStreamWatcher::spawn(prefs.discord_mute_on_stream, move |active| {
+                let _ = stream_proxy.send_event(Event::DiscordStreamChanged(active));
+            });
+        let output_devices = yt_reflect_audio::list_output_devices();
 
         let mut play_queue = PlayQueue {
             repeat: prefs.queue.repeat,
@@ -605,6 +627,11 @@ impl App {
             stream_retry_offset: 0,
             last_lyric_idx: None,
             last_frame: Instant::now(),
+            discord_rpc,
+            discord_stream,
+            output_devices,
+            last_discord_key: None,
+            last_discord_update: Instant::now() - Duration::from_secs(10),
             drag_slider: None,
             home_feed: None,
             home_chips: Vec::new(),
@@ -848,6 +875,75 @@ impl App {
             && let Err(error) = self.prefs.save(path)
         {
             eprintln!("Could not save {APP_NAME} settings: {error}");
+        }
+    }
+
+    fn sync_discord_and_tray(&mut self, snap: &Snapshot) {
+        let current = self.play_queue.current_item();
+        let (track_id, title, artist, album, thumbnail_url, duration_secs) =
+            if let Some(item) = current {
+                let dur = snap
+                    .duration_ns
+                    .map(|ns| ns / 1_000_000_000)
+                    .or(item.duration_secs);
+                (
+                    item.id.clone(),
+                    item.title.clone(),
+                    item.artist.clone(),
+                    item.album.clone(),
+                    item.thumbnail_url.clone(),
+                    dur,
+                )
+            } else {
+                (String::new(), String::new(), String::new(), String::new(), None, None)
+            };
+
+        if let Some(tray) = &self.tray {
+            tray.update_status(tray::TrayTrackStatus {
+                playing: snap.playing,
+                title: title.clone(),
+                artist: artist.clone(),
+            });
+        }
+
+        if !self.prefs.discord_rpc_enabled {
+            return;
+        }
+
+        let pos_secs = snap.position_ns / 1_000_000_000;
+        let should_push = match &self.last_discord_key {
+            Some((prev_id, prev_playing, prev_pos)) => {
+                if *prev_id != track_id || *prev_playing != snap.playing {
+                    true
+                } else if snap.playing {
+                    let elapsed = self.last_discord_update.elapsed().as_secs();
+                    let expected = prev_pos.saturating_add(elapsed);
+                    pos_secs.abs_diff(expected) >= 4
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+
+        if should_push {
+            self.last_discord_key = Some((track_id.clone(), snap.playing, pos_secs));
+            self.last_discord_update = Instant::now();
+            let payload = if title.is_empty() {
+                None
+            } else {
+                Some(discord::DiscordPresenceTrack {
+                    id: track_id,
+                    title,
+                    artist,
+                    album,
+                    thumbnail_url,
+                    playing: snap.playing,
+                    position_secs: pos_secs,
+                    duration_secs,
+                })
+            };
+            self.discord_rpc.update(payload);
         }
     }
 
@@ -2100,6 +2196,42 @@ impl App {
                     3000 => 6000,
                     _ => 0,
                 };
+            }
+            UiAction::ToggleAudioNormalization => {
+                self.prefs.audio_normalization = !self.prefs.audio_normalization;
+                let _ = self.audio.set_normalization(self.prefs.audio_normalization);
+                self.checkpoint();
+            }
+            UiAction::ToggleDolbyAtmos => {
+                self.prefs.dolby_atmos = !self.prefs.dolby_atmos;
+                let _ = self.audio.set_dolby_atmos(self.prefs.dolby_atmos);
+                self.checkpoint();
+            }
+            UiAction::SelectAudioOutputDevice(device) => {
+                self.prefs.audio_output_device = device.clone();
+                let _ = self.audio.set_output_device(device);
+                self.checkpoint();
+            }
+            UiAction::RefreshAudioOutputDevices => {
+                self.output_devices = yt_reflect_audio::list_output_devices();
+            }
+            UiAction::ToggleDiscordRpc => {
+                self.prefs.discord_rpc_enabled = !self.prefs.discord_rpc_enabled;
+                self.discord_rpc.set_enabled(self.prefs.discord_rpc_enabled);
+                self.last_discord_key = None;
+                self.checkpoint();
+            }
+            UiAction::ToggleDiscordMuteOnStream => {
+                self.prefs.discord_mute_on_stream = !self.prefs.discord_mute_on_stream;
+                self.discord_stream
+                    .set_enabled(self.prefs.discord_mute_on_stream);
+                if !self.prefs.discord_mute_on_stream {
+                    self.audio.set_stream_muted(false);
+                } else {
+                    self.audio
+                        .set_stream_muted(self.discord_stream.is_streaming());
+                }
+                self.checkpoint();
             }
             UiAction::ToggleEqEnabled => {
                 self.prefs.eq_enabled = !self.prefs.eq_enabled;
@@ -3644,6 +3776,22 @@ impl App {
                 .collect(),
             gains: self.prefs.eq_gains,
             crossfade_ms: self.prefs.crossfade_ms,
+            normalization_enabled: self.prefs.audio_normalization,
+            dolby_atmos_enabled: self.prefs.dolby_atmos,
+            output_devices: self.output_devices.clone(),
+            selected_output_device: self.prefs.audio_output_device.clone(),
+        };
+
+        let discord_status = match self.discord_rpc.status() {
+            discord::DiscordRpcStatus::Disabled => "Rich Presence: Disabled",
+            discord::DiscordRpcStatus::Disconnected => "Rich Presence: Waiting for Discord",
+            discord::DiscordRpcStatus::Connected => "Rich Presence: Connected to Discord",
+        };
+        let discord = UiDiscordState {
+            rpc_enabled: self.prefs.discord_rpc_enabled,
+            rpc_status: String::from(discord_status),
+            mute_on_stream: self.prefs.discord_mute_on_stream,
+            stream_detected: self.discord_stream.is_streaming(),
         };
 
         let preview_seek = match &self.pressed {
@@ -3751,6 +3899,7 @@ impl App {
             lyrics: &self.lyrics_ui,
             playback,
             eq,
+            discord,
             context_menu: self.context_menu.clone(),
             glass_config: self.prefs.glass_config,
             background_config: self.prefs.background_config,
@@ -4102,10 +4251,31 @@ impl ApplicationHandler<Event> for App {
                     self.redraw();
                 }
             }
+            Event::Tray(tray::TrayAction::PlayPause) => {
+                self.activate(UiAction::TogglePlay);
+                let snap = self.audio.snapshot();
+                self.sync_discord_and_tray(&snap);
+            }
+            Event::Tray(tray::TrayAction::Next) => {
+                self.activate(UiAction::Next);
+                let snap = self.audio.snapshot();
+                self.sync_discord_and_tray(&snap);
+            }
+            Event::Tray(tray::TrayAction::Previous) => {
+                self.activate(UiAction::Previous);
+                let snap = self.audio.snapshot();
+                self.sync_discord_and_tray(&snap);
+            }
             Event::Tray(tray::TrayAction::Exit) => {
                 self.tray = None;
                 event_loop.exit();
                 return;
+            }
+            Event::DiscordStreamChanged(active) => {
+                if self.prefs.discord_mute_on_stream {
+                    self.audio.set_stream_muted(active);
+                    self.redraw();
+                }
             }
             Event::PickedWallpaper(picked) => {
                 self.picker_open = false;
@@ -4457,6 +4627,7 @@ impl ApplicationHandler<Event> for App {
         let dt = (now.saturating_duration_since(self.last_frame).as_secs_f32()).clamp(0.001, 0.05);
         self.last_frame = now;
         let snap = self.audio.snapshot();
+        self.sync_discord_and_tray(&snap);
         let playing = snap.playing;
         if self.scroll_spring.target > self.max_scroll_y {
             self.scroll_spring.set_target(self.max_scroll_y.max(0.0));
@@ -4597,6 +4768,8 @@ impl ApplicationHandler<Event> for App {
             self.prefs.custom_bg_fps = None;
             self.save_background(&[old_path, old_orig]);
         }
+        self.discord_stream.shutdown();
+        self.discord_rpc.shutdown();
         self.tray = None;
         self.transport = None;
         self.audio.shutdown();
@@ -4859,6 +5032,7 @@ fn parse_launch_options(args: Vec<OsString>) -> LaunchOptions {
                         "background" | "bg" => Some(SettingsTab::Background),
                         "player" | "lyrics" => Some(SettingsTab::PlayerLyrics),
                         "audio" | "eq" | "equalizer" => Some(SettingsTab::Equalizer),
+                        "discord" => Some(SettingsTab::Discord),
                         _ => None,
                     };
                 }

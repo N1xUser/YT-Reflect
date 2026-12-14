@@ -1,7 +1,17 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
+    PlayPause,
+    Next,
+    Previous,
     Exit,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayTrackStatus {
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
 }
 
 #[cfg(target_os = "windows")]
@@ -9,10 +19,10 @@ mod imp {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
 
-    use super::TrayAction;
+    use super::{TrayAction, TrayTrackStatus};
 
     type Hwnd = *mut c_void;
     type Hinstance = *mut c_void;
@@ -28,14 +38,17 @@ mod imp {
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_TRAY: u32 = 0x8001;
+    const WM_TRAY_UPDATE: u32 = 0x8002;
 
     const NIM_ADD: u32 = 0x0000_0000;
+    const NIM_MODIFY: u32 = 0x0000_0001;
     const NIM_DELETE: u32 = 0x0000_0002;
     const NIF_MESSAGE: u32 = 0x0000_0001;
     const NIF_ICON: u32 = 0x0000_0002;
     const NIF_TIP: u32 = 0x0000_0004;
 
     const MF_STRING: u32 = 0x0000_0000;
+    const MF_GRAYED: u32 = 0x0000_0001;
     const MF_SEPARATOR: u32 = 0x0000_0800;
     const TPM_RIGHTBUTTON: u32 = 0x0002;
     const TPM_NONOTIFY: u32 = 0x0080;
@@ -48,6 +61,9 @@ mod imp {
 
     const ID_SHOW: usize = 1001;
     const ID_EXIT: usize = 1002;
+    const ID_PLAY_PAUSE: usize = 1003;
+    const ID_NEXT: usize = 1004;
+    const ID_PREVIOUS: usize = 1005;
 
     #[repr(C)]
     struct Point {
@@ -178,6 +194,7 @@ mod imp {
         icon: Hicon,
         owns_icon: bool,
         taskbar_created: u32,
+        status: Arc<Mutex<TrayTrackStatus>>,
     }
 
     pub fn show_existing() -> bool {
@@ -193,7 +210,31 @@ mod imp {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn make_nid(hwnd: Hwnd, icon: Hicon) -> NotifyIconDataW {
+    fn clamp_label(text: &str, max_chars: usize) -> String {
+        let count = text.chars().count();
+        if count <= max_chars {
+            text.to_owned()
+        } else {
+            let mut s: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+            s.push_str("...");
+            s
+        }
+    }
+
+    fn format_tooltip(status: &TrayTrackStatus) -> String {
+        if status.title.is_empty() {
+            String::from("Youtube Reflect")
+        } else if status.artist.is_empty() {
+            clamp_label(&format!("Youtube Reflect - {}", status.title), 120)
+        } else {
+            clamp_label(
+                &format!("Youtube Reflect - {} - {}", status.title, status.artist),
+                120,
+            )
+        }
+    }
+
+    fn make_nid(hwnd: Hwnd, icon: Hicon, tooltip: &str) -> NotifyIconDataW {
         let mut nid: NotifyIconDataW = unsafe { zeroed() };
         nid.cb_size = size_of::<NotifyIconDataW>() as u32;
         nid.h_wnd = hwnd;
@@ -201,7 +242,7 @@ mod imp {
         nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.u_callback_message = WM_TRAY;
         nid.h_icon = icon;
-        let tip = wide("Youtube Reflect");
+        let tip = wide(tooltip);
         let len = tip.len().min(nid.sz_tip.len());
         nid.sz_tip[..len].copy_from_slice(&tip[..len]);
         nid
@@ -212,11 +253,34 @@ mod imp {
         if menu.is_null() {
             return;
         }
+        let status = state
+            .status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let play_pause_label = wide(if status.playing { "Pause" } else { "Play" });
+        let next_label = wide("Next Track");
+        let prev_label = wide("Previous Track");
         let open_label = wide("Open Youtube Reflect");
         let exit_label = wide("Exit");
+
         unsafe {
-            AppendMenuW(menu, MF_STRING, ID_SHOW, open_label.as_ptr());
+            if !status.title.is_empty() {
+                let header = if status.artist.is_empty() {
+                    clamp_label(&status.title, 44)
+                } else {
+                    clamp_label(&format!("{} - {}", status.title, status.artist), 48)
+                };
+                let header_w = wide(&header);
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, header_w.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            }
+            AppendMenuW(menu, MF_STRING, ID_PLAY_PAUSE, play_pause_label.as_ptr());
+            AppendMenuW(menu, MF_STRING, ID_NEXT, next_label.as_ptr());
+            AppendMenuW(menu, MF_STRING, ID_PREVIOUS, prev_label.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, ID_SHOW, open_label.as_ptr());
             AppendMenuW(menu, MF_STRING, ID_EXIT, exit_label.as_ptr());
             SetMenuDefaultItem(menu, ID_SHOW as u32, 0);
             let mut pt = Point { x: 0, y: 0 };
@@ -234,6 +298,9 @@ mod imp {
             DestroyMenu(menu);
             PostMessageW(hwnd, WM_NULL, 0, 0);
             match cmd {
+                ID_PLAY_PAUSE => (state.callback)(TrayAction::PlayPause),
+                ID_NEXT => (state.callback)(TrayAction::Next),
+                ID_PREVIOUS => (state.callback)(TrayAction::Previous),
                 ID_SHOW => (state.callback)(TrayAction::Show),
                 ID_EXIT => (state.callback)(TrayAction::Exit),
                 _ => {}
@@ -263,8 +330,24 @@ mod imp {
                     }
                     _ => {}
                 }
+            } else if msg == WM_TRAY_UPDATE {
+                let tooltip = state
+                    .status
+                    .lock()
+                    .map(|g| format_tooltip(&g))
+                    .unwrap_or_else(|_| String::from("Youtube Reflect"));
+                let nid = make_nid(hwnd, state.icon, &tooltip);
+                unsafe {
+                    Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+                return 0;
             } else if state.taskbar_created != 0 && msg == state.taskbar_created {
-                let nid = make_nid(hwnd, state.icon);
+                let tooltip = state
+                    .status
+                    .lock()
+                    .map(|g| format_tooltip(&g))
+                    .unwrap_or_else(|_| String::from("Youtube Reflect"));
+                let nid = make_nid(hwnd, state.icon, &tooltip);
                 unsafe {
                     Shell_NotifyIconW(NIM_ADD, &nid);
                 }
@@ -283,7 +366,7 @@ mod imp {
                     let state = unsafe { Box::from_raw(ptr) };
                     unsafe {
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                        let nid = make_nid(hwnd, state.icon);
+                        let nid = make_nid(hwnd, state.icon, "Youtube Reflect");
                         Shell_NotifyIconW(NIM_DELETE, &nid);
                         if state.owns_icon && !state.icon.is_null() {
                             DestroyIcon(state.icon);
@@ -302,11 +385,14 @@ mod imp {
     pub struct SystemTray {
         hwnd: usize,
         thread: Option<JoinHandle<()>>,
+        status: Arc<Mutex<TrayTrackStatus>>,
     }
 
     impl SystemTray {
         pub fn spawn(callback: impl Fn(TrayAction) + Send + 'static) -> Option<Self> {
             let (tx, rx) = mpsc::channel::<usize>();
+            let status = Arc::new(Mutex::new(TrayTrackStatus::default()));
+            let thread_status = Arc::clone(&status);
             let handle = thread::Builder::new()
                 .name(String::from("yt-reflect-tray"))
                 .spawn(move || unsafe {
@@ -363,9 +449,10 @@ mod imp {
                         icon,
                         owns_icon,
                         taskbar_created,
+                        status: thread_status,
                     });
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
-                    let nid = make_nid(hwnd, icon);
+                    let nid = make_nid(hwnd, icon, "Youtube Reflect");
                     Shell_NotifyIconW(NIM_ADD, &nid);
                     let _ = tx.send(hwnd as usize);
                     let mut msg: Msg = zeroed();
@@ -383,7 +470,26 @@ mod imp {
             Some(Self {
                 hwnd,
                 thread: Some(handle),
+                status,
             })
+        }
+
+        pub fn update_status(&self, next: TrayTrackStatus) {
+            let changed = if let Ok(mut guard) = self.status.lock() {
+                if *guard != next {
+                    *guard = next;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed && self.hwnd != 0 {
+                unsafe {
+                    PostMessageW(self.hwnd as Hwnd, WM_TRAY_UPDATE, 0, 0);
+                }
+            }
         }
     }
 
@@ -404,7 +510,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::TrayAction;
+    use super::{TrayAction, TrayTrackStatus};
 
     pub fn show_existing() -> bool {
         false
@@ -416,6 +522,8 @@ mod imp {
         pub fn spawn(_callback: impl Fn(TrayAction) + Send + 'static) -> Option<Self> {
             None
         }
+
+        pub fn update_status(&self, _next: TrayTrackStatus) {}
     }
 }
 
