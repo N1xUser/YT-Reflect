@@ -326,6 +326,7 @@ pub struct ResolvedAudioStream {
     pub channels: u16,
     pub duration_ms: Option<u64>,
     pub content_length: Option<u64>,
+    pub loudness_db_x100: Option<i32>,
     pub is_range_readable: bool,
     pub user_agent: String,
     pub request_headers: Vec<(String, String)>,

@@ -1380,6 +1380,13 @@ impl InnertubeClient {
                 });
             }
 
+            let loudness_db_x100 = response
+                .pointer("/playerConfig/audioConfig/loudnessDb")
+                .or_else(|| response.pointer("/playerConfig/audioConfig/perceptualLoudnessDb"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+                .map(|v| (v * 100.0).round() as i32);
+
             let (mut candidates, _) = match parser::parse_player_audio_candidates(&response) {
                 Ok(res) => res,
                 Err(reason) => {
@@ -1431,6 +1438,7 @@ impl InnertubeClient {
                     channels: candidate.channels,
                     duration_ms: candidate.duration_ms,
                     content_length: candidate.content_length,
+                    loudness_db_x100,
                     is_range_readable: probe == ProbeResult::RangeReadable,
                     user_agent: client.user_agent.to_owned(),
                     request_headers: headers,

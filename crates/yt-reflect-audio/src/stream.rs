@@ -64,6 +64,7 @@ pub struct StreamSource {
     pub sample_rate_hz_hint: Option<u32>,
     pub duration_ms_hint: Option<u64>,
     pub content_length_hint: Option<u64>,
+    pub loudness_db_x100: Option<i32>,
 }
 
 impl StreamSource {
@@ -177,6 +178,7 @@ impl From<&yt_reflect_domain::catalog::ResolvedAudioStream> for StreamSource {
         if let Some(content_length) = stream.content_length {
             source = source.with_content_length(content_length);
         }
+        source.loudness_db_x100 = stream.loudness_db_x100;
         source
     }
 }

@@ -1,7 +1,6 @@
 mod atmos;
 mod decode;
 mod eq;
-mod normalize;
 mod opus;
 mod live;
 pub use live::ffmpeg;
@@ -58,11 +57,22 @@ enum Command {
         cancel: Arc<AtomicBool>,
     },
     Equalizer([f32; 10]),
-    Normalization(bool),
     DolbyAtmos(bool, DolbyAtmosMode),
     OutputDevice(Option<String>),
     Stop,
     Wake,
+}
+
+pub fn youtube_normalization_gain(loudness_db_x100: Option<i32>) -> f32 {
+    let Some(db_x100) = loudness_db_x100 else {
+        return 1.0;
+    };
+    let loudness_db = db_x100 as f32 / 100.0;
+    if !loudness_db.is_finite() {
+        return 1.0;
+    }
+    let gain_db = (-loudness_db).clamp(-14.0, 0.0);
+    10.0_f32.powf(gain_db / 20.0)
 }
 
 pub fn perceptual_volume_gain(slider: f32) -> f32 {
@@ -149,6 +159,8 @@ struct Clock {
     timeline_revision: AtomicU64,
     published_generation: AtomicU64,
     volume: AtomicU32,
+    normalization_enabled: AtomicBool,
+    normalization_gain: AtomicU32,
     muted: AtomicBool,
     stream_muted: AtomicBool,
     playing: AtomicBool,
@@ -189,6 +201,8 @@ impl Clock {
             timeline_revision: AtomicU64::new(0),
             published_generation: AtomicU64::new(VOID),
             volume: AtomicU32::new(0.8_f32.to_bits()),
+            normalization_enabled: AtomicBool::new(false),
+            normalization_gain: AtomicU32::new(1.0_f32.to_bits()),
             muted: AtomicBool::new(false),
             stream_muted: AtomicBool::new(false),
             playing: AtomicBool::new(false),
@@ -481,7 +495,10 @@ impl Audio {
     }
 
     pub fn set_normalization(&self, enabled: bool) -> bool {
-        self.send(Command::Normalization(enabled))
+        self.clock
+            .normalization_enabled
+            .store(enabled, Ordering::Release);
+        true
     }
 
     pub fn set_dolby_atmos(&self, enabled: bool, mode: DolbyAtmosMode) -> bool {
@@ -531,6 +548,7 @@ struct TrackStamp {
     codec: AudioCodec,
     bitrate_kbps: u32,
     sample_rate_hz: u32,
+    normalization_gain: f32,
 }
 
 struct Output {
@@ -723,8 +741,6 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
     let mut request = 0;
     let mut equalizer = eq::Equalizer::default();
     let mut gains = [0.0; 10];
-    let mut normalizer = normalize::LoudnessNormalizer::default();
-    let mut normalization_enabled = false;
     let mut atmos = atmos::DolbyAtmosEngine::default();
     let mut atmos_enabled = false;
     let mut atmos_mode = DolbyAtmosMode::Dynamic;
@@ -766,8 +782,11 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                     let generation = clock.restart(0, request);
                     clock.set_fallback_telemetry(AudioCodec::Unknown, 0, 0);
                     equalizer.clear_history();
-                    normalizer.reset();
                     atmos.reset();
+                    let track_norm_gain = match &source {
+                        MediaInput::Url(stream) => youtube_normalization_gain(stream.loudness_db_x100),
+                        MediaInput::File(_) => 1.0,
+                    };
                     let result = open_input(&source, Arc::clone(&clock.io_buffering), cancel)
                         .and_then(|(mut decoder, info)| {
                             let clamped = position_ns.min(info.duration_ns.unwrap_or(VOID));
@@ -788,6 +807,9 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                                 .store(info.duration_ns.unwrap_or(VOID), Ordering::Release);
                             clock.fallback_position.store(position, Ordering::Release);
                             clock.set_fallback_telemetry(info.codec, bitrate, info.sample_rate);
+                            clock
+                                .normalization_gain
+                                .store(track_norm_gain.to_bits(), Ordering::Release);
                             deck = Some(Deck::new(
                                 decoder,
                                 position,
@@ -798,6 +820,7 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                                     codec: info.codec,
                                     bitrate_kbps: bitrate,
                                     sample_rate_hz: info.sample_rate,
+                                    normalization_gain: track_norm_gain,
                                 },
                             ));
                             clock.playing.store(play, Ordering::Release);
@@ -831,12 +854,19 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                                     .then_some(current.track.duration / 1_000_000);
                                 let limited = crossfade_duration_ms(fade_ms, outgoing)
                                     .min(info.duration_ns.map_or(VOID, |ns| ns / 3_000_000));
+                                let track_norm_gain = match &source {
+                                    MediaInput::Url(stream) => {
+                                        youtube_normalization_gain(stream.loudness_db_x100)
+                                    }
+                                    MediaInput::File(_) => 1.0,
+                                };
                                 let track = TrackStamp {
                                     request,
                                     duration: info.duration_ns.unwrap_or(VOID),
                                     codec: info.codec,
                                     bitrate_kbps: info.bitrate_kbps.unwrap_or(0),
                                     sample_rate_hz: info.sample_rate,
+                                    normalization_gain: track_norm_gain,
                                 };
                                 standby = Some(Upcoming {
                                     deck: Deck::new(decoder, 0, current.generation, track),
@@ -866,7 +896,6 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                                 let generation = clock.restart(actual, request);
                                 deck.reset(actual, generation);
                                 equalizer.clear_history();
-                                normalizer.reset();
                                 atmos.reset();
                                 if let Some(next) = &mut standby {
                                     if next.deck.frames == 0 || next.deck.decoder.seek(0).is_ok() {
@@ -888,11 +917,9 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                     clock.set_fallback_telemetry(AudioCodec::Unknown, 0, 0);
                     clock.restart(0, 0);
                     equalizer.clear_history();
-                    normalizer.reset();
                     atmos.reset();
                 }
                 Command::Equalizer(value) => gains = value,
-                Command::Normalization(enabled) => normalization_enabled = enabled,
                 Command::DolbyAtmos(enabled, mode) => {
                     atmos_enabled = enabled;
                     atmos_mode = mode;
@@ -934,7 +961,6 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
         if let (Some(output), Some(deck)) = (&mut output, &mut deck) {
             equalizer.update(output.rate, gains);
             atmos.configure(output.rate, atmos_enabled, atmos_mode);
-            normalizer.configure(output.rate, normalization_enabled);
             let frames = output.producer.slots();
             for _ in 0..frames {
                 if deck.done {
@@ -944,8 +970,7 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                     Ok(mut frame) => {
                         frame.stereo = frame.stereo.map(|pcm| {
                             let eqed = equalizer.run(pcm);
-                            let spatial = atmos.run(eqed);
-                            normalizer.run(spatial)
+                            atmos.run(eqed)
                         });
                         if output.producer.push(frame).is_err() {
                             break;
@@ -1042,10 +1067,17 @@ fn stream<S: SizedSample + FromSample<f32>>(
                     .unwrap_or_default()
                     .as_nanos() as u64;
                 let wall = clock.now().saturating_add(delay);
+                let norm_enabled = clock.normalization_enabled.load(Ordering::Relaxed);
+                let norm_gain = if norm_enabled {
+                    f32::from_bits(clock.normalization_gain.load(Ordering::Relaxed))
+                } else {
+                    1.0
+                };
                 let target = if muted {
                     0.0
                 } else {
                     perceptual_volume_gain(f32::from_bits(clock.volume.load(Ordering::Relaxed)))
+                        * norm_gain
                 };
                 let mut first = None;
                 let mut last = None;
@@ -1060,6 +1092,9 @@ fn stream<S: SizedSample + FromSample<f32>>(
                     codec: AudioCodec::from_u8(clock.anchor_codec.load(Ordering::Relaxed)),
                     bitrate_kbps: clock.anchor_bitrate.load(Ordering::Relaxed),
                     sample_rate_hz: clock.anchor_sample_rate.load(Ordering::Relaxed),
+                    normalization_gain: f32::from_bits(
+                        clock.normalization_gain.load(Ordering::Relaxed),
+                    ),
                 };
                 let mut prior_end = clock.submitted_until.load(Ordering::Relaxed);
                 let mut handoff = None;
@@ -1083,6 +1118,10 @@ fn stream<S: SizedSample + FromSample<f32>>(
                             if track.request != packet.track.request {
                                 handoff = Some((track, prior_end, audible_at));
                                 track = packet.track;
+                                clock.normalization_gain.store(
+                                    track.normalization_gain.to_bits(),
+                                    Ordering::Relaxed,
+                                );
                                 first = None;
                             }
                             match packet.stereo {
@@ -1251,6 +1290,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(flac.format_badge(), "FLAC 44.1kHz");
+    }
+
+    #[test]
+    fn youtube_normalization_gain_attenuates_loud_tracks_and_never_clips() {
+        assert_eq!(youtube_normalization_gain(None), 1.0);
+        assert_eq!(youtube_normalization_gain(Some(-450)), 1.0);
+        let loud = youtube_normalization_gain(Some(600));
+        assert!((loud - 0.501_187).abs() < 0.005);
+        let very_loud = youtube_normalization_gain(Some(2000));
+        assert!((very_loud - 10.0_f32.powf(-14.0 / 20.0)).abs() < 0.002);
     }
 
     #[test]
