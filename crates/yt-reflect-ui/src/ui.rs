@@ -2573,6 +2573,23 @@ fn is_card_hovered(state: &UiViewState, bounds: Rect, action: &UiAction) -> bool
     bounds.contains(state.cursor[0], state.cursor[1]) && is_hovered(&state.hover, action)
 }
 
+fn hover_glass_intersects(state: &UiViewState, bounds: Rect) -> bool {
+    if state.anim.hover_alpha.value <= 0.02 {
+        return false;
+    }
+    let hw = state.anim.hover_w.value;
+    let hh = state.anim.hover_h.value;
+    if hw < 8.0 || hh < 8.0 {
+        return false;
+    }
+    let hx = state.anim.hover_x.value;
+    let hy = state.anim.hover_y.value;
+    hx < bounds.x + bounds.w
+        && hx + hw > bounds.x
+        && hy < bounds.y + bounds.h
+        && hy + hh > bounds.y
+}
+
 fn begin_card_hover(scene: &mut Scene, bounds: Rect, hovered: bool, state: &UiViewState) -> Layer {
     let previous = scene.layer();
     if hovered {
@@ -2589,6 +2606,8 @@ fn begin_card_hover(scene: &mut Scene, bounds: Rect, hovered: bool, state: &UiVi
                 is_side_panel: false,
             });
         }
+        scene.set_layer(Layer::Overlay);
+    } else if bounds.y >= 58.0 && hover_glass_intersects(state, bounds) {
         scene.set_layer(Layer::Overlay);
     }
     previous
