@@ -34,3 +34,39 @@ impl EqualizerPreset {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum DolbyAtmosMode {
+    #[default]
+    Dynamic,
+    MusicBalanced,
+    MusicWarm,
+    MusicDetailed,
+    Movie,
+    Game,
+    Voice,
+}
+
+impl DolbyAtmosMode {
+    pub const ALL: [Self; 7] = [
+        Self::Dynamic,
+        Self::MusicBalanced,
+        Self::MusicWarm,
+        Self::MusicDetailed,
+        Self::Movie,
+        Self::Game,
+        Self::Voice,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dynamic => "Dynamic",
+            Self::MusicBalanced => "Music (Balanced)",
+            Self::MusicWarm => "Music (Warm)",
+            Self::MusicDetailed => "Music (Detailed)",
+            Self::Movie => "Movie",
+            Self::Game => "Game",
+            Self::Voice => "Voice",
+        }
+    }
+}

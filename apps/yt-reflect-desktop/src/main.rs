@@ -33,14 +33,14 @@ use yt_reflect_domain::catalog::{
     AlbumPage, ArtistPage, AuthSession, CatalogItem, ExploreFeed, HomeFeed, MoodCategory,
     PlaylistPage, ResolvedAudioStream, SearchPage, Track,
 };
-use yt_reflect_domain::equalizer::EqualizerPreset;
+use yt_reflect_domain::equalizer::{DolbyAtmosMode, EqualizerPreset};
 use yt_reflect_domain::lyrics::Lyrics;
 use yt_reflect_ui::ui::{
     DrawerTab, Hit, LibraryFilter, NavTab, NowPlayingMode, Route, SearchFilterTab, UiAccountState,
     UiAction, UiArtistDetail, UiBrowsePage, UiCard, UiCollectionDetail, UiContextMenu,
     UiDiscordState, UiEqState,
     UiItemKind, UiLyricLine, UiMoodCard, UiPlayback, UiPlaylistRef, UiSearchPage, UiShelf,
-    UiTrack, UiViewState, compose_ui, hit_at, hover_target_at, same_target,
+    UiTrack, UiViewState, compose_ui, hit_at, hover_target_at, same_target, volume_fraction,
 };
 use yt_reflect_ui::{
     APP_NAME, AppBackgroundMode, ArtworkPixels, AudioQualityPref, BackgroundVideoQuality,
@@ -525,14 +525,14 @@ impl App {
             .and_then(|path| Preferences::load(path).ok())
             .unwrap_or_default();
         audio.volume(prefs.volume);
-        let initial_eq = if prefs.eq_enabled {
+        let initial_eq = if prefs.eq_enabled && !prefs.dolby_atmos {
             prefs.eq_gains
         } else {
             [0.0; 10]
         };
         let _ = audio.equalizer(initial_eq);
         let _ = audio.set_normalization(prefs.audio_normalization);
-        let _ = audio.set_dolby_atmos(prefs.dolby_atmos);
+        let _ = audio.set_dolby_atmos(prefs.dolby_atmos, prefs.dolby_atmos_mode);
         if prefs.audio_output_device.is_some() {
             let _ = audio.set_output_device(prefs.audio_output_device.clone());
         }
@@ -2204,8 +2204,25 @@ impl App {
             }
             UiAction::ToggleDolbyAtmos => {
                 self.prefs.dolby_atmos = !self.prefs.dolby_atmos;
-                let _ = self.audio.set_dolby_atmos(self.prefs.dolby_atmos);
+                let _ = self
+                    .audio
+                    .set_dolby_atmos(self.prefs.dolby_atmos, self.prefs.dolby_atmos_mode);
+                let applied_eq = if self.prefs.dolby_atmos || !self.prefs.eq_enabled {
+                    [0.0; 10]
+                } else {
+                    self.prefs.eq_gains
+                };
+                let _ = self.audio.equalizer(applied_eq);
                 self.checkpoint();
+            }
+            UiAction::SelectDolbyAtmosMode(index) => {
+                if let Some(&mode) = DolbyAtmosMode::ALL.get(index) {
+                    self.prefs.dolby_atmos_mode = mode;
+                    self.prefs.dolby_atmos = true;
+                    let _ = self.audio.set_dolby_atmos(true, mode);
+                    let _ = self.audio.equalizer([0.0; 10]);
+                    self.checkpoint();
+                }
             }
             UiAction::SelectAudioOutputDevice(device) => {
                 self.prefs.audio_output_device = device.clone();
@@ -2234,6 +2251,9 @@ impl App {
                 self.checkpoint();
             }
             UiAction::ToggleEqEnabled => {
+                if self.prefs.dolby_atmos {
+                    return;
+                }
                 self.prefs.eq_enabled = !self.prefs.eq_enabled;
                 let applied = if self.prefs.eq_enabled {
                     self.prefs.eq_gains
@@ -2243,6 +2263,9 @@ impl App {
                 let _ = self.audio.equalizer(applied);
             }
             UiAction::ResetEqFlat => {
+                if self.prefs.dolby_atmos {
+                    return;
+                }
                 self.prefs.equalizer = EqualizerPreset::Flat;
                 self.prefs.eq_gains = [0.0; 10];
                 if self.prefs.eq_enabled {
@@ -2250,6 +2273,9 @@ impl App {
                 }
             }
             UiAction::SetEqBand { band, gain } => {
+                if self.prefs.dolby_atmos {
+                    return;
+                }
                 if band < 10 {
                     self.prefs.eq_enabled = true;
                     self.prefs.eq_gains[band] = gain.clamp(-12.0, 12.0);
@@ -2257,6 +2283,9 @@ impl App {
                 }
             }
             UiAction::SelectEqPreset(index) => {
+                if self.prefs.dolby_atmos {
+                    return;
+                }
                 if let Some(&preset) = EqualizerPreset::ALL.get(index) {
                     let gains = preset.gains();
                     self.prefs.equalizer = preset;
@@ -3767,6 +3796,10 @@ impl App {
             .iter()
             .position(|&p| p == self.prefs.equalizer)
             .unwrap_or(0);
+        let atmos_mode_index = DolbyAtmosMode::ALL
+            .iter()
+            .position(|&m| m == self.prefs.dolby_atmos_mode)
+            .unwrap_or(0);
         let eq = UiEqState {
             enabled: self.prefs.eq_enabled,
             preset_index,
@@ -3778,6 +3811,11 @@ impl App {
             crossfade_ms: self.prefs.crossfade_ms,
             normalization_enabled: self.prefs.audio_normalization,
             dolby_atmos_enabled: self.prefs.dolby_atmos,
+            dolby_atmos_mode_index: atmos_mode_index,
+            dolby_atmos_mode_labels: DolbyAtmosMode::ALL
+                .iter()
+                .map(|m| m.label().to_owned())
+                .collect(),
             output_devices: self.output_devices.clone(),
             selected_output_device: self.prefs.audio_output_device.clone(),
         };
@@ -4426,7 +4464,11 @@ impl ApplicationHandler<Event> for App {
                     .map(|(b, r)| (b.x, b.y, b.w, b.h, r));
                 self.anim.set_hover_target(hover_target);
                 if let Some((bounds, template)) = self.drag_slider.clone() {
-                    let frac = ((coord.x - bounds.x) / bounds.w.max(1.0)).clamp(0.0, 1.0);
+                    let frac = if matches!(template, UiAction::Volume(_)) {
+                        volume_fraction(bounds, coord.x)
+                    } else {
+                        ((coord.x - bounds.x) / bounds.w.max(1.0)).clamp(0.0, 1.0)
+                    };
                     let action = slider_action_with_fraction(&template, frac);
                     self.pressed = Some(action.clone());
                     if !matches!(action, UiAction::Seek(_)) {
@@ -4493,8 +4535,12 @@ impl ApplicationHandler<Event> for App {
                     if let Some(hit) = matched_hit
                         && is_slider_action(&hit.action)
                     {
-                        let frac = ((self.cursor[0] - hit.bounds.x) / hit.bounds.w.max(1.0))
-                            .clamp(0.0, 1.0);
+                        let frac = if matches!(hit.action, UiAction::Volume(_)) {
+                            volume_fraction(hit.bounds, self.cursor[0])
+                        } else {
+                            ((self.cursor[0] - hit.bounds.x) / hit.bounds.w.max(1.0))
+                                .clamp(0.0, 1.0)
+                        };
                         let action = slider_action_with_fraction(&hit.action, frac);
                         self.drag_slider = Some((hit.bounds, hit.action));
                         self.pressed = Some(action.clone());

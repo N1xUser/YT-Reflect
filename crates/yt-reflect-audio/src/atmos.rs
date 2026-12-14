@@ -1,4 +1,118 @@
 use jocforge_domain::spatial::bed_source_points::{BedSourcePoint, selected_bed_source_points};
+use yt_reflect_domain::equalizer::DolbyAtmosMode;
+
+#[derive(Clone, Copy)]
+struct ModeTuning {
+    lfe: f32,
+    front_direct: f32,
+    front_width: f32,
+    center_vocal: f32,
+    side_diff: f32,
+    side_width: f32,
+    rear_diff: f32,
+    height_air: f32,
+    height_diff: f32,
+    warm_blend: f32,
+    output_trim: f32,
+}
+
+impl ModeTuning {
+    fn for_mode(mode: DolbyAtmosMode) -> Self {
+        match mode {
+            DolbyAtmosMode::Dynamic => Self {
+                lfe: 0.24,
+                front_direct: 0.72,
+                front_width: 0.16,
+                center_vocal: 0.36,
+                side_diff: 0.34,
+                side_width: 0.20,
+                rear_diff: 0.22,
+                height_air: 0.30,
+                height_diff: 0.14,
+                warm_blend: 0.10,
+                output_trim: 0.84,
+            },
+            DolbyAtmosMode::MusicBalanced => Self {
+                lfe: 0.18,
+                front_direct: 0.78,
+                front_width: 0.12,
+                center_vocal: 0.26,
+                side_diff: 0.26,
+                side_width: 0.14,
+                rear_diff: 0.16,
+                height_air: 0.24,
+                height_diff: 0.10,
+                warm_blend: 0.08,
+                output_trim: 0.86,
+            },
+            DolbyAtmosMode::MusicWarm => Self {
+                lfe: 0.34,
+                front_direct: 0.74,
+                front_width: 0.14,
+                center_vocal: 0.28,
+                side_diff: 0.28,
+                side_width: 0.14,
+                rear_diff: 0.18,
+                height_air: 0.12,
+                height_diff: 0.08,
+                warm_blend: 0.26,
+                output_trim: 0.83,
+            },
+            DolbyAtmosMode::MusicDetailed => Self {
+                lfe: 0.16,
+                front_direct: 0.74,
+                front_width: 0.20,
+                center_vocal: 0.32,
+                side_diff: 0.32,
+                side_width: 0.22,
+                rear_diff: 0.20,
+                height_air: 0.42,
+                height_diff: 0.18,
+                warm_blend: 0.03,
+                output_trim: 0.84,
+            },
+            DolbyAtmosMode::Movie => Self {
+                lfe: 0.36,
+                front_direct: 0.68,
+                front_width: 0.22,
+                center_vocal: 0.44,
+                side_diff: 0.42,
+                side_width: 0.24,
+                rear_diff: 0.30,
+                height_air: 0.34,
+                height_diff: 0.18,
+                warm_blend: 0.12,
+                output_trim: 0.80,
+            },
+            DolbyAtmosMode::Game => Self {
+                lfe: 0.24,
+                front_direct: 0.70,
+                front_width: 0.26,
+                center_vocal: 0.30,
+                side_diff: 0.38,
+                side_width: 0.28,
+                rear_diff: 0.26,
+                height_air: 0.40,
+                height_diff: 0.20,
+                warm_blend: 0.04,
+                output_trim: 0.82,
+            },
+            DolbyAtmosMode::Voice => Self {
+                lfe: 0.06,
+                front_direct: 0.76,
+                front_width: 0.06,
+                center_vocal: 0.56,
+                side_diff: 0.14,
+                side_width: 0.06,
+                rear_diff: 0.08,
+                height_air: 0.16,
+                height_diff: 0.04,
+                warm_blend: 0.14,
+                output_trim: 0.86,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct OnePole {
@@ -126,6 +240,7 @@ impl BedProjection {
 pub struct DolbyAtmosEngine {
     rate: u32,
     enabled: bool,
+    mode: DolbyAtmosMode,
     mix: f32,
     mix_step: f32,
     beds: [BedProjection; 9],
@@ -147,6 +262,7 @@ impl Default for DolbyAtmosEngine {
         let mut engine = Self {
             rate: 0,
             enabled: false,
+            mode: DolbyAtmosMode::Dynamic,
             mix: 0.0,
             mix_step: 1.0 / 960.0,
             beds: build_beds(48_000),
@@ -162,7 +278,7 @@ impl Default for DolbyAtmosEngine {
             diff_l: [AllPass::new(149, 0.32), AllPass::new(331, 0.24)],
             diff_r: [AllPass::new(173, 0.32), AllPass::new(367, 0.24)],
         };
-        engine.configure(48_000, false);
+        engine.configure(48_000, false, DolbyAtmosMode::Dynamic);
         engine
     }
 }
@@ -173,7 +289,7 @@ fn build_beds(rate: u32) -> [BedProjection; 9] {
 }
 
 impl DolbyAtmosEngine {
-    pub fn configure(&mut self, rate: u32, enabled: bool) {
+    pub fn configure(&mut self, rate: u32, enabled: bool, mode: DolbyAtmosMode) {
         let rate = rate.max(8_000);
         if self.rate != rate {
             self.rate = rate;
@@ -200,6 +316,7 @@ impl DolbyAtmosEngine {
             self.mix_step = 1.0 / (0.025 * rate as f32).max(1.0);
         }
         self.enabled = enabled;
+        self.mode = mode;
     }
 
     pub fn reset(&mut self) {
@@ -257,20 +374,22 @@ impl DolbyAtmosEngine {
             diff_r = ap.run(diff_r);
         }
 
-        let mut out_l = lfe * 0.22;
-        let mut out_r = lfe * 0.22;
+        let tuning = ModeTuning::for_mode(self.mode);
+
+        let mut out_l = lfe * tuning.lfe;
+        let mut out_r = lfe * tuning.lfe;
 
         for (i, bed) in self.beds.iter().enumerate() {
             let bed_signal = match bed.bed_id {
-                0 => l * 0.72 + side * 0.14,
-                1 => r * 0.72 - side * 0.14,
-                2 => center_band * 0.34,
-                4 => diff_l * 0.32 + side * 0.18,
-                5 => diff_r * 0.32 - side * 0.18,
-                6 => diff_l * 0.20,
-                7 => diff_r * 0.20,
-                8 => air_l * 0.28 + diff_l * 0.12,
-                9 => air_r * 0.28 + diff_r * 0.12,
+                0 => l * tuning.front_direct + side * tuning.front_width,
+                1 => r * tuning.front_direct - side * tuning.front_width,
+                2 => center_band * tuning.center_vocal,
+                4 => diff_l * tuning.side_diff + side * tuning.side_width,
+                5 => diff_r * tuning.side_diff - side * tuning.side_width,
+                6 => diff_l * tuning.rear_diff,
+                7 => diff_r * tuning.rear_diff,
+                8 => air_l * tuning.height_air + diff_l * tuning.height_diff,
+                9 => air_r * tuning.height_air + diff_r * tuning.height_diff,
                 _ => 0.0,
             };
 
@@ -287,8 +406,9 @@ impl DolbyAtmosEngine {
 
         let smooth_l = self.presence_lp_l.lowpass(out_l);
         let smooth_r = self.presence_lp_r.lowpass(out_r);
-        out_l = (out_l * 0.88 + smooth_l * 0.12) * 0.84;
-        out_r = (out_r * 0.88 + smooth_r * 0.12) * 0.84;
+        let dry_w = 1.0 - tuning.warm_blend;
+        out_l = (out_l * dry_w + smooth_l * tuning.warm_blend) * tuning.output_trim;
+        out_r = (out_r * dry_w + smooth_r * tuning.warm_blend) * tuning.output_trim;
 
         let wet = [soft_clip(out_l), soft_clip(out_r)];
         if self.mix >= 1.0 {
@@ -319,25 +439,27 @@ mod tests {
 
     #[test]
     fn atmos_engine_uses_jocforge_beds_and_stays_finite() {
-        let mut engine = DolbyAtmosEngine::default();
-        engine.configure(48_000, true);
-        let mut diff_energy = 0.0_f64;
-        for i in 0..4800 {
-            let t = i as f32 / 48_000.0;
-            let l = (t * std::f32::consts::TAU * 440.0).sin() * 0.4;
-            let r = (t * std::f32::consts::TAU * 880.0).sin() * 0.4;
-            let out = engine.run([l, r]);
-            assert!(out[0].is_finite() && out[1].is_finite());
-            assert!(out[0].abs() <= 1.0 && out[1].abs() <= 1.0);
-            diff_energy += f64::from((out[0] - out[1]).abs());
+        for mode in DolbyAtmosMode::ALL {
+            let mut engine = DolbyAtmosEngine::default();
+            engine.configure(48_000, true, mode);
+            let mut diff_energy = 0.0_f64;
+            for i in 0..4800 {
+                let t = i as f32 / 48_000.0;
+                let l = (t * std::f32::consts::TAU * 440.0).sin() * 0.4;
+                let r = (t * std::f32::consts::TAU * 880.0).sin() * 0.4;
+                let out = engine.run([l, r]);
+                assert!(out[0].is_finite() && out[1].is_finite());
+                assert!(out[0].abs() <= 1.0 && out[1].abs() <= 1.0);
+                diff_energy += f64::from((out[0] - out[1]).abs());
+            }
+            assert!(diff_energy > 10.0);
         }
-        assert!(diff_energy > 10.0);
     }
 
     #[test]
     fn atmos_bypass_is_bit_exact_when_disabled() {
         let mut engine = DolbyAtmosEngine::default();
-        engine.configure(48_000, false);
+        engine.configure(48_000, false, DolbyAtmosMode::Dynamic);
         let sample = [0.25, -0.35];
         assert_eq!(engine.run(sample), sample);
     }

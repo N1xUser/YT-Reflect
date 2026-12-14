@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use yt_reflect_domain::equalizer::EqualizerPreset;
+use yt_reflect_domain::equalizer::{DolbyAtmosMode, EqualizerPreset};
 use yt_reflect_domain::queue::Queue;
 use yt_reflect_ui::{AppBackgroundConfig, AudioQualityPref, GlassConfig, LyricsConfig, PlayerConfig};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,7 @@ pub struct Preferences {
     pub audio_quality: AudioQualityPref,
     pub audio_normalization: bool,
     pub dolby_atmos: bool,
+    pub dolby_atmos_mode: DolbyAtmosMode,
     pub audio_output_device: Option<String>,
     pub discord_rpc_enabled: bool,
     pub discord_mute_on_stream: bool,
@@ -68,6 +69,7 @@ impl Default for Preferences {
             audio_quality: AudioQualityPref::Auto,
             audio_normalization: false,
             dolby_atmos: false,
+            dolby_atmos_mode: DolbyAtmosMode::Dynamic,
             audio_output_device: None,
             discord_rpc_enabled: false,
             discord_mute_on_stream: false,

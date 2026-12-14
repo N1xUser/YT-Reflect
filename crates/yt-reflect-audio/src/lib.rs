@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use yt_reflect_domain::equalizer::DolbyAtmosMode;
 use yt_reflect_domain::{crossfade_duration_ms, crossfade_gains};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, OutputCallbackInfo, SampleFormat, SizedSample};
@@ -58,7 +59,7 @@ enum Command {
     },
     Equalizer([f32; 10]),
     Normalization(bool),
-    DolbyAtmos(bool),
+    DolbyAtmos(bool, DolbyAtmosMode),
     OutputDevice(Option<String>),
     Stop,
     Wake,
@@ -481,8 +482,8 @@ impl Audio {
         self.send(Command::Normalization(enabled))
     }
 
-    pub fn set_dolby_atmos(&self, enabled: bool) -> bool {
-        self.send(Command::DolbyAtmos(enabled))
+    pub fn set_dolby_atmos(&self, enabled: bool, mode: DolbyAtmosMode) -> bool {
+        self.send(Command::DolbyAtmos(enabled, mode))
     }
 
     pub fn set_output_device(&self, device_name: Option<String>) -> bool {
@@ -724,6 +725,7 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
     let mut normalization_enabled = false;
     let mut atmos = atmos::DolbyAtmosEngine::default();
     let mut atmos_enabled = false;
+    let mut atmos_mode = DolbyAtmosMode::Dynamic;
     let mut preferred_device: Option<String> = None;
     loop {
         let event = if output.is_some() {
@@ -889,7 +891,10 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                 }
                 Command::Equalizer(value) => gains = value,
                 Command::Normalization(enabled) => normalization_enabled = enabled,
-                Command::DolbyAtmos(enabled) => atmos_enabled = enabled,
+                Command::DolbyAtmos(enabled, mode) => {
+                    atmos_enabled = enabled;
+                    atmos_mode = mode;
+                }
                 Command::OutputDevice(device_name) => {
                     if preferred_device != device_name {
                         preferred_device = device_name;
@@ -932,7 +937,7 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
         }
         if let (Some(output), Some(deck)) = (&mut output, &mut deck) {
             equalizer.update(output.rate, gains);
-            atmos.configure(output.rate, atmos_enabled);
+            atmos.configure(output.rate, atmos_enabled, atmos_mode);
             normalizer.configure(output.rate, normalization_enabled);
             let frames = output.producer.slots();
             for _ in 0..frames {

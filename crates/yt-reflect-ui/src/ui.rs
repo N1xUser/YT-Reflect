@@ -315,6 +315,8 @@ pub struct UiEqState {
     pub crossfade_ms: u64,
     pub normalization_enabled: bool,
     pub dolby_atmos_enabled: bool,
+    pub dolby_atmos_mode_index: usize,
+    pub dolby_atmos_mode_labels: Vec<String>,
     pub output_devices: Vec<String>,
     pub selected_output_device: Option<String>,
 }
@@ -545,6 +547,7 @@ pub enum UiAction {
     ToggleCrossfade,
     ToggleAudioNormalization,
     ToggleDolbyAtmos,
+    SelectDolbyAtmosMode(usize),
     SelectAudioOutputDevice(Option<String>),
     RefreshAudioOutputDevices,
     ToggleDiscordRpc,
@@ -670,6 +673,7 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
         | UiAction::LoadMore
         | UiAction::ResetEqFlat
         | UiAction::ToggleCrossfade
+        | UiAction::SelectDolbyAtmosMode(_)
         | UiAction::SelectAudioOutputDevice(_)
         | UiAction::RefreshAudioOutputDevices
         | UiAction::OpenSettingsTab(_) => (hit.bounds.h * 0.5).clamp(12.0, 22.0),
@@ -678,12 +682,23 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
     Some((hit.bounds, r))
 }
 
+pub fn volume_fraction(bounds: Rect, x: f32) -> f32 {
+    if bounds.h >= 28.0 && bounds.w > 72.0 {
+        let min_fill = 62.0_f32.min(bounds.w - 6.0);
+        let zero_x = bounds.x + 3.0 + min_fill;
+        let full_x = bounds.x + bounds.w - 3.0;
+        ((x - zero_x) / (full_x - zero_x).max(1.0)).clamp(0.0, 1.0)
+    } else {
+        ((x - bounds.x) / bounds.w.max(1.0)).clamp(0.0, 1.0)
+    }
+}
+
 pub fn hit_at(hits: &[Hit], x: f32, y: f32) -> Option<UiAction> {
     let hit = hits.iter().rev().find(|hit| hit.bounds.contains(x, y))?;
     let fraction = ((x - hit.bounds.x) / hit.bounds.w.max(1.0)).clamp(0.0, 1.0);
     Some(match &hit.action {
         UiAction::Seek(_) => UiAction::Seek(fraction),
-        UiAction::Volume(_) => UiAction::Volume(fraction),
+        UiAction::Volume(_) => UiAction::Volume(volume_fraction(hit.bounds, x)),
         UiAction::SetGlassParam { param, .. } => UiAction::SetGlassParam {
             param: *param,
             value: param.from_fraction(fraction),
@@ -4832,28 +4847,85 @@ fn compose_settings_equalizer(
             pal,
         );
     }
-    y += 60.0;
+    y += 56.0;
+
+    if state.eq.dolby_atmos_enabled {
+        if y + 24.0 >= -20.0 && y <= viewport_h + 40.0 {
+            scene.text_styled(
+                Rect::new(x0, y, max_w, 20.0),
+                14.0,
+                TextWeight::Bold,
+                TextAlign::Left,
+                pal.text_secondary,
+                "Dolby Atmos Profile",
+            );
+        }
+        y += 28.0;
+        let mut ax = x0;
+        for (i, label) in state.eq.dolby_atmos_mode_labels.iter().enumerate() {
+            let aw = (label.len() as f32 * 8.0 + 28.0).max(88.0);
+            if ax + aw > x0 + max_w && ax > x0 {
+                ax = x0;
+                y += 42.0;
+            }
+            if y + 36.0 >= -20.0 && y <= viewport_h + 40.0 {
+                pill_button_base(
+                    scene,
+                    hits,
+                    Rect::new(ax, y, aw, 34.0),
+                    label,
+                    UiAction::SelectDolbyAtmosMode(i),
+                    state.eq.dolby_atmos_mode_index == i,
+                    &state.hover,
+                    pal,
+                );
+            }
+            ax += aw + 8.0;
+        }
+        y += 48.0;
+    }
+
+    let eq_locked = state.eq.dolby_atmos_enabled;
+    let eq_active = state.eq.enabled && !eq_locked;
+    let mut locked_hits = Vec::new();
+    let eq_hits: &mut Vec<Hit> = if eq_locked { &mut locked_hits } else { hits };
+
+    if eq_locked {
+        if y + 24.0 >= -20.0 && y <= viewport_h + 40.0 {
+            scene.text_styled(
+                Rect::new(x0, y, max_w, 20.0),
+                13.0,
+                TextWeight::Regular,
+                TextAlign::Left,
+                pal.text_dim,
+                "Manual 10-Band Equalizer and presets are disabled while Dolby Atmos is active.",
+            );
+        }
+        y += 28.0;
+    }
 
     if y + 48.0 >= -20.0 && y <= viewport_h + 40.0 {
-        compose_toggle_row(
-            scene,
-            hits,
-            Rect::new(x0, y, max_w - 134.0, 44.0),
-            "Enable 10-Band Equalizer",
-            state.eq.enabled,
-            UiAction::ToggleEqEnabled,
-            pal,
-        );
-        pill_button_base(
-            scene,
-            hits,
-            Rect::new(x0 + max_w - 122.0, y + 4.0, 122.0, 36.0),
-            "Reset Flat",
-            UiAction::ResetEqFlat,
-            false,
-            &state.hover,
-            pal,
-        );
+        scene.with_opacity(if eq_locked { 0.45 } else { 1.0 }, |scene| {
+            compose_toggle_row(
+                scene,
+                eq_hits,
+                Rect::new(x0, y, max_w - 134.0, 44.0),
+                "Enable 10-Band Equalizer",
+                eq_active,
+                UiAction::ToggleEqEnabled,
+                pal,
+            );
+            pill_button_base(
+                scene,
+                eq_hits,
+                Rect::new(x0 + max_w - 122.0, y + 4.0, 122.0, 36.0),
+                "Reset Flat",
+                UiAction::ResetEqFlat,
+                false,
+                &state.hover,
+                pal,
+            );
+        });
     }
     y += 60.0;
 
@@ -4863,8 +4935,12 @@ fn compose_settings_equalizer(
             14.0,
             TextWeight::Bold,
             TextAlign::Left,
-            pal.text_secondary,
-            "Presets",
+            if eq_locked {
+                pal.text_dim
+            } else {
+                pal.text_secondary
+            },
+            "Manual Equalizer Presets",
         );
     }
     y += 28.0;
@@ -4872,16 +4948,18 @@ fn compose_settings_equalizer(
     for (i, label) in state.eq.preset_labels.iter().enumerate() {
         let pw = (label.len() as f32 * 8.6 + 30.0).max(88.0);
         if y + 36.0 >= -20.0 && y <= viewport_h + 40.0 {
-            pill_button_base(
-                scene,
-                hits,
-                Rect::new(px, y, pw, 34.0),
-                label,
-                UiAction::SelectEqPreset(i),
-                state.eq.preset_index == i,
-                &state.hover,
-                pal,
-            );
+            scene.with_opacity(if eq_locked { 0.42 } else { 1.0 }, |scene| {
+                pill_button_base(
+                    scene,
+                    eq_hits,
+                    Rect::new(px, y, pw, 34.0),
+                    label,
+                    UiAction::SelectEqPreset(i),
+                    !eq_locked && state.eq.preset_index == i,
+                    &state.hover,
+                    pal,
+                );
+            });
         }
         px += pw + 10.0;
     }
@@ -4893,7 +4971,11 @@ fn compose_settings_equalizer(
             14.0,
             TextWeight::Bold,
             TextAlign::Left,
-            pal.text_secondary,
+            if eq_locked {
+                pal.text_dim
+            } else {
+                pal.text_secondary
+            },
             "10-Band Frequency Controls (-12 dB to +12 dB)",
         );
     }
@@ -4912,46 +4994,48 @@ fn compose_settings_equalizer(
         let sx = x0 + col as f32 * (col_w + gap);
         let sy = y + row as f32 * 64.0;
         if sy + 58.0 >= -20.0 && sy <= viewport_h + 40.0 {
-            let card = Rect::new(sx, sy, col_w, 56.0);
-            scene.solid(card, 14.0, pal.surface);
-            scene.text_styled(
-                Rect::new(card.x + 14.0, card.y + 8.0, 74.0, 18.0),
-                13.0,
-                TextWeight::Bold,
-                TextAlign::Left,
-                if state.eq.enabled {
-                    pal.text_primary
-                } else {
-                    pal.text_dim
-                },
-                freqs[band],
-            );
-            scene.text_styled(
-                Rect::new(card.x + card.w - 76.0, card.y + 8.0, 62.0, 18.0),
-                12.5,
-                TextWeight::Bold,
-                TextAlign::Right,
-                if gain.abs() > 0.05 && state.eq.enabled {
-                    pal.accent
-                } else {
-                    pal.text_secondary
-                },
-                format!("{:+.1} dB", gain),
-            );
-            let frac = ((gain + 12.0) / 24.0).clamp(0.0, 1.0);
-            compose_slider(
-                scene,
-                hits,
-                Rect::new(card.x + 14.0, card.y + 30.0, card.w - 28.0, 20.0),
-                frac,
-                UiAction::SetEqBand { band, gain },
-                state.eq.enabled,
-                if state.eq.enabled {
-                    pal.accent
-                } else {
-                    pal.text_dim
-                },
-            );
+            scene.with_opacity(if eq_locked { 0.42 } else { 1.0 }, |scene| {
+                let card = Rect::new(sx, sy, col_w, 56.0);
+                scene.solid(card, 14.0, pal.surface);
+                scene.text_styled(
+                    Rect::new(card.x + 14.0, card.y + 8.0, 74.0, 18.0),
+                    13.0,
+                    TextWeight::Bold,
+                    TextAlign::Left,
+                    if eq_active {
+                        pal.text_primary
+                    } else {
+                        pal.text_dim
+                    },
+                    freqs[band],
+                );
+                scene.text_styled(
+                    Rect::new(card.x + card.w - 76.0, card.y + 8.0, 62.0, 18.0),
+                    12.5,
+                    TextWeight::Bold,
+                    TextAlign::Right,
+                    if gain.abs() > 0.05 && eq_active {
+                        pal.accent
+                    } else {
+                        pal.text_secondary
+                    },
+                    format!("{:+.1} dB", gain),
+                );
+                let frac = ((gain + 12.0) / 24.0).clamp(0.0, 1.0);
+                compose_slider(
+                    scene,
+                    eq_hits,
+                    Rect::new(card.x + 14.0, card.y + 30.0, card.w - 28.0, 20.0),
+                    frac,
+                    UiAction::SetEqBand { band, gain },
+                    eq_active,
+                    if eq_active {
+                        pal.accent
+                    } else {
+                        pal.text_dim
+                    },
+                );
+            });
         }
     }
     y += (10usize.div_ceil(cols) as f32) * 64.0 + 18.0;
@@ -5221,33 +5305,54 @@ fn compose_toggle_row(
     let in_base_visible =
         prev_layer == Layer::Base && rect.y >= 58.0 && rect.y + rect.h <= pal.dock_top;
     scene.solid(rect, 14.0, pal.surface);
-    if in_base_visible {
-        scene.set_layer(Layer::Overlay);
-    }
-    scene.text_styled(
-        Rect::new(rect.x + 14.0, rect.y + 13.0, rect.w - 86.0, 18.0),
-        13.5,
-        TextWeight::Bold,
-        TextAlign::Left,
-        pal.text_primary,
-        label,
-    );
-    let sw = Rect::new(rect.x + rect.w - 58.0, rect.y + 9.0, 44.0, 26.0);
+    let sw = Rect::new(rect.x + rect.w - 64.0, rect.y + 10.0, 50.0, 24.0);
     scene.solid(
         sw,
-        13.0,
+        12.0,
         if enabled {
             pal.switch_green
         } else {
             color(0x2B303E, 1.0)
         },
     );
+    let knob_w = 30.0;
+    let knob_h = 28.0;
     let knob_x = if enabled {
-        sw.x + sw.w - 23.0
+        sw.x + sw.w - knob_w + 3.0
     } else {
-        sw.x + 3.0
+        sw.x - 3.0
     };
-    scene.solid(Rect::new(knob_x, sw.y + 3.0, 20.0, 20.0), 10.0, pal.white);
+    let knob_rect = Rect::new(knob_x, sw.y - 2.0, knob_w, knob_h);
+    if in_base_visible {
+        scene.glass_styled(Glass {
+            bounds: knob_rect,
+            radius: knob_h * 0.5,
+            tint: color(0xFFFFFF, if enabled { 0.24 } else { 0.18 }),
+            lens: 18.0,
+            rim: 0.42,
+            saturation: 1.75,
+            aberration: 0.075,
+            shadow: 0.28,
+            is_side_panel: false,
+        });
+        scene.set_layer(Layer::Overlay);
+        scene.border(
+            knob_rect,
+            knob_h * 0.5,
+            1.0,
+            color(0xFFFFFF, if enabled { 0.42 } else { 0.28 }),
+        );
+    } else {
+        scene.solid(knob_rect, knob_h * 0.5, pal.white);
+    }
+    scene.text_styled(
+        Rect::new(rect.x + 14.0, rect.y + 13.0, rect.w - 92.0, 18.0),
+        13.5,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_primary,
+        label,
+    );
     if in_base_visible {
         scene.set_layer(prev_layer);
     }
@@ -6270,7 +6375,9 @@ fn compose_now_playing(
         } else {
             state.playback.volume.clamp(0.0, 1.0)
         };
-        let fill_w = (vol_pill.w * vol_val).clamp(62.0, vol_pill.w - 6.0);
+        let min_fill = 62.0_f32.min(vol_pill.w - 6.0);
+        let max_fill = (vol_pill.w - 6.0).max(min_fill);
+        let fill_w = min_fill + (max_fill - min_fill) * vol_val;
         let inner_vol = Rect::new(vol_pill.x + 3.0, vol_pill.y + 3.0, fill_w, vol_pill.h - 6.0);
         scene.with_opacity(0.72, |scene| {
             scene.glass_styled(Glass {
@@ -6321,8 +6428,8 @@ fn compose_now_playing(
         );
     }
 
-    let queue_btn = Rect::new(col_x + 8.0, bar_y, 44.0, 40.0);
-    let lyrics_btn = Rect::new(col_x + col_w - 52.0, bar_y, 44.0, 40.0);
+    let queue_btn = Rect::new(col_x + 8.0, bar_y, 40.0, 40.0);
+    let lyrics_btn = Rect::new(col_x + col_w - 48.0, bar_y, 40.0, 40.0);
     let mid_bar = Rect::new(center_x - 84.0, bar_y, 168.0, 40.0);
     scene.glass_styled(Glass {
         bounds: mid_bar,
@@ -6336,7 +6443,7 @@ fn compose_now_playing(
         is_side_panel: false,
     });
     let drawer_showing = has_drawer && state.drawer != DrawerTab::None;
-    footer_icon_button(
+    glass_circle_button(
         scene,
         hits,
         queue_btn,
@@ -6384,7 +6491,7 @@ fn compose_now_playing(
         &state.hover,
         pal,
     );
-    footer_icon_button(
+    glass_circle_button(
         scene,
         hits,
         lyrics_btn,
@@ -7158,41 +7265,88 @@ fn compose_eq_drawer(
 
     let mut py = baseline + 64.0;
     let col_w = (body.w - 8.0) * 0.5;
-    for (i, label) in state.eq.preset_labels.iter().enumerate() {
-        let px = body.x + (i % 2) as f32 * (col_w + 8.0);
-        let y = py + (i / 2) as f32 * 40.0;
-        let btn = Rect::new(px, y, col_w, 32.0);
-        let active = state.eq.preset_index == i;
-        let action = UiAction::SelectEqPreset(i);
-        scene.solid(
-            btn,
-            14.0,
-            if active {
-                pal.white
-            } else if is_hovered(&state.hover, &action) {
-                color(0xFFFFFF, 0.16)
-            } else {
-                color(0xFFFFFF, 0.08)
-            },
-        );
+    if state.eq.dolby_atmos_enabled {
         scene.text_styled(
-            Rect::new(btn.x, btn.y + 8.0, btn.w, 16.0),
-            13.0,
+            Rect::new(body.x, py, body.w, 18.0),
+            12.0,
             TextWeight::Bold,
-            TextAlign::Center,
-            if active {
-                pal.dark_ink
-            } else {
-                pal.text_primary
-            },
-            label,
+            TextAlign::Left,
+            pal.accent,
+            "Dolby Atmos Active (Manual EQ locked)",
         );
-        hits.push(Hit {
-            bounds: btn,
-            action,
-        });
+        py += 24.0;
+        for (i, label) in state.eq.dolby_atmos_mode_labels.iter().enumerate() {
+            let px = body.x + (i % 2) as f32 * (col_w + 8.0);
+            let y = py + (i / 2) as f32 * 38.0;
+            let btn = Rect::new(px, y, col_w, 30.0);
+            let active = state.eq.dolby_atmos_mode_index == i;
+            let action = UiAction::SelectDolbyAtmosMode(i);
+            scene.solid(
+                btn,
+                14.0,
+                if active {
+                    pal.white
+                } else if is_hovered(&state.hover, &action) {
+                    color(0xFFFFFF, 0.16)
+                } else {
+                    color(0xFFFFFF, 0.08)
+                },
+            );
+            scene.text_styled(
+                Rect::new(btn.x, btn.y + 7.0, btn.w, 16.0),
+                12.0,
+                TextWeight::Bold,
+                TextAlign::Center,
+                if active {
+                    pal.dark_ink
+                } else {
+                    pal.text_primary
+                },
+                label,
+            );
+            hits.push(Hit {
+                bounds: btn,
+                action,
+            });
+        }
+        py += (state.eq.dolby_atmos_mode_labels.len().div_ceil(2) as f32) * 38.0 + 12.0;
+    } else {
+        for (i, label) in state.eq.preset_labels.iter().enumerate() {
+            let px = body.x + (i % 2) as f32 * (col_w + 8.0);
+            let y = py + (i / 2) as f32 * 40.0;
+            let btn = Rect::new(px, y, col_w, 32.0);
+            let active = state.eq.preset_index == i;
+            let action = UiAction::SelectEqPreset(i);
+            scene.solid(
+                btn,
+                14.0,
+                if active {
+                    pal.white
+                } else if is_hovered(&state.hover, &action) {
+                    color(0xFFFFFF, 0.16)
+                } else {
+                    color(0xFFFFFF, 0.08)
+                },
+            );
+            scene.text_styled(
+                Rect::new(btn.x, btn.y + 8.0, btn.w, 16.0),
+                13.0,
+                TextWeight::Bold,
+                TextAlign::Center,
+                if active {
+                    pal.dark_ink
+                } else {
+                    pal.text_primary
+                },
+                label,
+            );
+            hits.push(Hit {
+                bounds: btn,
+                action,
+            });
+        }
+        py += (state.eq.preset_labels.len().div_ceil(2) as f32) * 40.0 + 12.0;
     }
-    py += (state.eq.preset_labels.len().div_ceil(2) as f32) * 40.0 + 12.0;
 
     let fade_label = if state.eq.crossfade_ms == 0 {
         "Crossfade: Off".to_owned()
