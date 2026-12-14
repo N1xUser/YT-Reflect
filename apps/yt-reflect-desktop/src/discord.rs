@@ -1,16 +1,13 @@
-use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use discord_presence::Client;
+use discord_presence::models::{Activity, ActivityType, DisplayType};
 
-const DEFAULT_CLIENT_ID: &str = "1352410782909038694";
-const OP_HANDSHAKE: u32 = 0;
-const OP_FRAME: u32 = 1;
-const OP_CLOSE: u32 = 2;
+const DEFAULT_CLIENT_ID: u64 = 1_177_081_335_727_267_940;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -63,9 +60,14 @@ impl DiscordRpc {
             DiscordRpcStatus::Disabled as u8
         }));
         let worker_status = Arc::clone(&status);
+        let parsed_id = client_id
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&id| id > 0)
+            .unwrap_or(DEFAULT_CLIENT_ID);
         let worker = thread::Builder::new()
             .name(String::from("yt-reflect-discord-rpc"))
-            .spawn(move || run_worker(rx, worker_status, enabled, client_id))
+            .spawn(move || run_worker(rx, worker_status, enabled, parsed_id))
             .ok();
         Self {
             tx: Some(tx),
@@ -106,130 +108,6 @@ impl Drop for DiscordRpc {
     }
 }
 
-struct IpcConn {
-    #[cfg(target_os = "windows")]
-    pipe: std::fs::File,
-    #[cfg(unix)]
-    stream: std::os::unix::net::UnixStream,
-    nonce: u64,
-}
-
-impl IpcConn {
-    fn connect(client_id: &str) -> Option<Self> {
-        let mut conn = Self::open_transport()?;
-        let handshake = json!({
-            "v": 1,
-            "client_id": client_id,
-        });
-        if conn.write_packet(OP_HANDSHAKE, &handshake).is_err() {
-            return None;
-        }
-        let _ = conn.read_packet();
-        Some(conn)
-    }
-
-    #[cfg(target_os = "windows")]
-    fn open_transport() -> Option<Self> {
-        use std::fs::OpenOptions;
-        for index in 0..10 {
-            let path = format!(r"\\.\pipe\discord-ipc-{index}");
-            if let Ok(pipe) = OpenOptions::new().read(true).write(true).open(&path) {
-                return Some(Self { pipe, nonce: 1 });
-            }
-        }
-        None
-    }
-
-    #[cfg(unix)]
-    fn open_transport() -> Option<Self> {
-        use std::os::unix::net::UnixStream;
-        let bases = [
-            std::env::var("XDG_RUNTIME_DIR").ok(),
-            std::env::var("TMPDIR").ok(),
-            Some(String::from("/tmp")),
-        ];
-        for base in bases.into_iter().flatten() {
-            for index in 0..10 {
-                let path = format!("{base}/discord-ipc-{index}");
-                if let Ok(stream) = UnixStream::connect(&path) {
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
-                    return Some(Self { stream, nonce: 1 });
-                }
-            }
-        }
-        None
-    }
-
-    #[cfg(not(any(target_os = "windows", unix)))]
-    fn open_transport() -> Option<Self> {
-        None
-    }
-
-    fn write_packet(&mut self, opcode: u32, payload: &Value) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec(payload)?;
-        let mut header = [0u8; 8];
-        header[0..4].copy_from_slice(&opcode.to_le_bytes());
-        header[4..8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-        #[cfg(target_os = "windows")]
-        {
-            self.pipe.write_all(&header)?;
-            self.pipe.write_all(&bytes)?;
-            self.pipe.flush()?;
-        }
-        #[cfg(unix)]
-        {
-            self.stream.write_all(&header)?;
-            self.stream.write_all(&bytes)?;
-            self.stream.flush()?;
-        }
-        Ok(())
-    }
-
-    fn read_packet(&mut self) -> std::io::Result<(u32, Vec<u8>)> {
-        let mut header = [0u8; 8];
-        #[cfg(target_os = "windows")]
-        self.pipe.read_exact(&mut header)?;
-        #[cfg(unix)]
-        self.stream.read_exact(&mut header)?;
-        let opcode = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        if len > 256 * 1024 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "IPC frame too large",
-            ));
-        }
-        let mut body = vec![0u8; len];
-        #[cfg(target_os = "windows")]
-        self.pipe.read_exact(&mut body)?;
-        #[cfg(unix)]
-        self.stream.read_exact(&mut body)?;
-        Ok((opcode, body))
-    }
-
-    fn set_activity(&mut self, track: Option<&DiscordPresenceTrack>) -> std::io::Result<()> {
-        self.nonce = self.nonce.wrapping_add(1);
-        let activity = track.map(build_activity_json).unwrap_or(Value::Null);
-        let payload = json!({
-            "cmd": "SET_ACTIVITY",
-            "args": {
-                "pid": std::process::id(),
-                "activity": activity,
-            },
-            "nonce": self.nonce.to_string(),
-        });
-        self.write_packet(OP_FRAME, &payload)?;
-        let _ = self.read_packet();
-        Ok(())
-    }
-
-    fn close(mut self) {
-        let _ = self.set_activity(None);
-        let _ = self.write_packet(OP_CLOSE, &json!({}));
-    }
-}
-
 fn clamp_discord_text(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -244,12 +122,12 @@ fn clamp_discord_text(text: &str, max_chars: usize) -> String {
         trimmed.to_owned()
     };
     if out.chars().count() < 2 {
-        out.push(' ');
+        out.push('\u{3164}');
     }
     out
 }
 
-fn build_activity_json(track: &DiscordPresenceTrack) -> Value {
+fn build_activity(act: Activity, track: &DiscordPresenceTrack) -> Activity {
     let details = clamp_discord_text(
         if track.title.is_empty() {
             "YT-Reflect"
@@ -269,12 +147,12 @@ fn build_activity_json(track: &DiscordPresenceTrack) -> Value {
     };
     let state = clamp_discord_text(&state_raw, 128);
 
-    let mut activity = json!({
-        "type": 2,
-        "details": details,
-        "state": state,
-        "instance": false,
-    });
+    let mut act = act
+        .activity_type(ActivityType::Listening)
+        .status_display(DisplayType::Details)
+        .details(details)
+        .state(state)
+        .instance(false);
 
     if track.playing {
         let now = SystemTime::now()
@@ -282,31 +160,41 @@ fn build_activity_json(track: &DiscordPresenceTrack) -> Value {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let start = now.saturating_sub(track.position_secs);
-        let mut ts = json!({ "start": start });
-        if let Some(dur) = track.duration_secs
-            && dur > 0
-        {
-            ts["end"] = json!(start.saturating_add(dur));
-        }
-        activity["timestamps"] = ts;
+        let end = track
+            .duration_secs
+            .filter(|&d| d > 0)
+            .map(|d| start.saturating_add(d));
+        act = act.timestamps(|ts| {
+            let ts = ts.start(start);
+            if let Some(end_ts) = end {
+                ts.end(end_ts)
+            } else {
+                ts
+            }
+        });
     }
 
-    let mut assets = json!({
-        "large_text": clamp_discord_text(
-            if track.album.is_empty() {
-                "YT-Reflect"
-            } else {
-                &track.album
-            },
-            128
-        ),
+    let large_text = clamp_discord_text(
+        if track.album.is_empty() {
+            "YT-Reflect"
+        } else {
+            &track.album
+        },
+        128,
+    );
+    let thumb = track
+        .thumbnail_url
+        .as_deref()
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        .map(str::to_owned);
+
+    act = act.assets(|mut assets| {
+        assets = assets.large_text(large_text);
+        if let Some(url) = thumb {
+            assets = assets.large_image(url);
+        }
+        assets
     });
-    if let Some(url) = &track.thumbnail_url
-        && (url.starts_with("https://") || url.starts_with("http://"))
-    {
-        assets["large_image"] = json!(url);
-    }
-    activity["assets"] = assets;
 
     if !track.id.is_empty()
         && track.id.len() <= 24
@@ -315,33 +203,67 @@ fn build_activity_json(track: &DiscordPresenceTrack) -> Value {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        activity["buttons"] = json!([
-            {
-                "label": "Listen on YouTube Music",
-                "url": format!("https://music.youtube.com/watch?v={}", track.id),
-            }
-        ]);
+        let url = format!("https://music.youtube.com/watch?v={}", track.id);
+        act = act.append_buttons(|button| button.label("Listen on YouTube Music").url(url));
     }
 
-    activity
+    act
+}
+
+fn start_client(client_id: u64, status: Arc<AtomicU8>) -> Client {
+    let mut client = Client::new(client_id);
+    let ready_status = Arc::clone(&status);
+    client
+        .on_ready(move |_| {
+            ready_status.store(DiscordRpcStatus::Connected as u8, Ordering::Release);
+        })
+        .persist();
+    let disc_status = Arc::clone(&status);
+    client
+        .on_disconnected(move |_| {
+            disc_status.store(DiscordRpcStatus::Disconnected as u8, Ordering::Release);
+        })
+        .persist();
+    let err_status = Arc::clone(&status);
+    client
+        .on_error(move |_| {
+            if !Client::is_ready() {
+                err_status.store(DiscordRpcStatus::Disconnected as u8, Ordering::Release);
+            }
+        })
+        .persist();
+    client.start();
+    client
+}
+
+fn stop_client(client: Option<Client>) {
+    if let Some(mut c) = client {
+        let _ = c.clear_activity();
+        let _ = c.shutdown();
+    }
 }
 
 fn run_worker(
     rx: Receiver<Command>,
     status: Arc<AtomicU8>,
     mut enabled: bool,
-    client_id: Option<String>,
+    client_id: u64,
 ) {
-    let mut conn: Option<IpcConn> = None;
+    let mut client: Option<Client> = if enabled {
+        Some(start_client(client_id, Arc::clone(&status)))
+    } else {
+        None
+    };
     let mut latest: Option<DiscordPresenceTrack> = None;
     let mut dirty = true;
-    let mut last_attempt = Instant::now() - Duration::from_secs(10);
+    let mut last_ready = false;
+    let mut last_push = Instant::now() - Duration::from_secs(10);
 
     loop {
-        let timeout = if enabled && conn.is_none() {
-            Duration::from_secs(4)
+        let timeout = if enabled {
+            Duration::from_millis(800)
         } else {
-            Duration::from_secs(15)
+            Duration::from_secs(10)
         };
 
         match rx.recv_timeout(timeout) {
@@ -349,14 +271,14 @@ fn run_worker(
                 if enabled != next {
                     enabled = next;
                     if !enabled {
-                        if let Some(c) = conn.take() {
-                            c.close();
-                        }
+                        stop_client(client.take());
                         status.store(DiscordRpcStatus::Disabled as u8, Ordering::Release);
+                        last_ready = false;
                     } else {
                         status.store(DiscordRpcStatus::Disconnected as u8, Ordering::Release);
+                        client = Some(start_client(client_id, Arc::clone(&status)));
                         dirty = true;
-                        last_attempt = Instant::now() - Duration::from_secs(10);
+                        last_ready = false;
                     }
                 }
             }
@@ -365,9 +287,7 @@ fn run_worker(
                 dirty = true;
             }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                if let Some(c) = conn.take() {
-                    c.close();
-                }
+                stop_client(client.take());
                 status.store(DiscordRpcStatus::Disabled as u8, Ordering::Release);
                 break;
             }
@@ -378,30 +298,29 @@ fn run_worker(
             continue;
         }
 
-        if conn.is_none() && last_attempt.elapsed() >= Duration::from_secs(4) {
-            last_attempt = Instant::now();
-            let id = client_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(DEFAULT_CLIENT_ID);
-            if let Some(connected) = IpcConn::connect(id) {
-                conn = Some(connected);
-                status.store(DiscordRpcStatus::Connected as u8, Ordering::Release);
+        let is_ready = Client::is_ready();
+        if is_ready {
+            status.store(DiscordRpcStatus::Connected as u8, Ordering::Release);
+            if !last_ready {
                 dirty = true;
-            } else {
-                status.store(DiscordRpcStatus::Disconnected as u8, Ordering::Release);
             }
+        } else {
+            status.store(DiscordRpcStatus::Disconnected as u8, Ordering::Release);
         }
+        last_ready = is_ready;
 
         if dirty
-            && let Some(active) = conn.as_mut()
+            && is_ready
+            && last_push.elapsed() >= Duration::from_millis(500)
+            && let Some(active) = client.as_mut()
         {
-            if active.set_activity(latest.as_ref()).is_err() {
-                conn = None;
-                status.store(DiscordRpcStatus::Disconnected as u8, Ordering::Release);
-            } else {
+            let res = match &latest {
+                Some(track) => active.set_activity(|act| build_activity(act, track)),
+                None => active.clear_activity(),
+            };
+            if res.is_ok() {
                 dirty = false;
+                last_push = Instant::now();
             }
         }
     }
@@ -412,7 +331,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_listening_activity_payload() {
+    fn builds_listening_activity_with_discord_presence() {
         let track = DiscordPresenceTrack {
             id: String::from("dQw4w9WgXcQ"),
             title: String::from("Never Gonna Give You Up"),
@@ -423,14 +342,11 @@ mod tests {
             position_secs: 42,
             duration_secs: Some(213),
         };
-        let payload = build_activity_json(&track);
-        assert_eq!(payload["type"], 2);
-        assert_eq!(payload["details"], "Never Gonna Give You Up");
-        assert!(payload["timestamps"]["start"].as_u64().is_some());
-        assert!(payload["timestamps"]["end"].as_u64().is_some());
-        assert_eq!(
-            payload["buttons"][0]["url"],
-            "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
-        );
+        let act = build_activity(Activity::new(), &track);
+        assert_eq!(act.details.as_deref(), Some("Never Gonna Give You Up"));
+        assert_eq!(act.activity_type, Some(ActivityType::Listening));
+        assert!(act.timestamps.is_some());
+        assert!(act.assets.is_some());
+        assert!(!act.buttons.is_empty());
     }
 }

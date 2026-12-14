@@ -1,7 +1,7 @@
 <div align="center">
   <img src="crates/yt-reflect-ui/assets/yt-reflect.webp" alt="Youtube Reflect Logo" width="88" height="88" />
   <h1>Youtube Reflect</h1>
-  <p><strong>Version 1.1.1</strong> — A fast, native desktop YouTube Music player with a Liquid Glass interface, synced lyrics, Dolby Atmos spatial audio (JOCForge), audio normalization, Discord Rich Presence, and built-in 10-band equalizer.</p>
+  <p><strong>Version 1.1.2</strong> — A fast, native desktop YouTube Music player with a Liquid Glass interface, synced lyrics, Dolby Atmos spatial audio (JOCForge), audio normalization, Discord Rich Presence, and built-in 10-band equalizer.</p>
   <p>Built from the ground up in Rust for Windows and Linux — no Electron, no browser overhead.</p>
 </div>
 
