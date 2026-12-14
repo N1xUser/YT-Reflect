@@ -130,7 +130,7 @@ fn clamp_discord_text(text: &str, max_chars: usize) -> String {
 fn build_activity(act: Activity, track: &DiscordPresenceTrack) -> Activity {
     let details = clamp_discord_text(
         if track.title.is_empty() {
-            "YT-Reflect"
+            "Youtube Reflect"
         } else {
             &track.title
         },
@@ -141,13 +141,14 @@ fn build_activity(act: Activity, track: &DiscordPresenceTrack) -> Activity {
     } else if !track.artist.is_empty() {
         track.artist.clone()
     } else if track.playing {
-        String::from("Listening on YT-Reflect")
+        String::from("Listening on Youtube Reflect")
     } else {
         String::from("Paused")
     };
     let state = clamp_discord_text(&state_raw, 128);
 
     let mut act = act
+        .name("Youtube Reflect")
         .activity_type(ActivityType::Listening)
         .status_display(DisplayType::Details)
         .details(details)
@@ -176,7 +177,7 @@ fn build_activity(act: Activity, track: &DiscordPresenceTrack) -> Activity {
 
     let large_text = clamp_discord_text(
         if track.album.is_empty() {
-            "YT-Reflect"
+            "Youtube Reflect"
         } else {
             &track.album
         },
@@ -204,7 +205,7 @@ fn build_activity(act: Activity, track: &DiscordPresenceTrack) -> Activity {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         let url = format!("https://music.youtube.com/watch?v={}", track.id);
-        act = act.append_buttons(|button| button.label("Listen on YouTube Music").url(url));
+        act = act.append_buttons(|button| button.label("Listen on Youtube Reflect").url(url));
     }
 
     act

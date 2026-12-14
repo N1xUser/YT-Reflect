@@ -14,7 +14,7 @@ memory-profile = ["yt-reflect-ui/memory-profile"]
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 base64 = "0.22"
-discord-presence = "3.2"
+discord-presence = { version = "3.2", features = ["unstable_name"] }
 yt-reflect-audio.workspace = true
 yt-reflect-domain.workspace = true
 yt-reflect-ui.workspace = true

@@ -1,8 +1,14 @@
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+const LOG_TAIL_BYTES: u64 = 24 * 1024;
+const LOG_FRESHNESS_SECS: u64 = 15;
 
 enum Command {
     SetEnabled(bool),
@@ -27,7 +33,7 @@ impl DiscordStreamWatcher {
                 let mut last_state = false;
                 loop {
                     let timeout = if active_enabled {
-                        Duration::from_millis(1500)
+                        Duration::from_millis(1000)
                     } else {
                         Duration::from_secs(30)
                     };
@@ -88,8 +94,120 @@ impl Drop for DiscordStreamWatcher {
     }
 }
 
-#[cfg(target_os = "windows")]
 fn detect_discord_streaming() -> bool {
+    if detect_discord_webrtc_log_streaming() {
+        return true;
+    }
+    detect_discord_stream_window()
+}
+
+fn discord_log_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = PathBuf::from(appdata);
+        for channel in ["discord", "discordptb", "discordcanary"] {
+            dirs.push(base.join(channel).join("logs"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = PathBuf::from(home).join(".config");
+        for channel in ["discord", "discordptb", "discordcanary"] {
+            dirs.push(base.join(channel).join("logs"));
+        }
+    }
+    dirs
+}
+
+fn find_newest_webrtc_log(dirs: &[PathBuf]) -> Option<(PathBuf, SystemTime)> {
+    let mut newest: Option<(PathBuf, SystemTime)> = None;
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.starts_with("discord-webrtc_") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() == 0 {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if newest.as_ref().is_none_or(|(_, prev)| modified > *prev) {
+                newest = Some((entry.path(), modified));
+            }
+        }
+    }
+    newest
+}
+
+fn read_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn detect_discord_webrtc_log_streaming() -> bool {
+    let dirs = discord_log_dirs();
+    let Some((path, modified)) = find_newest_webrtc_log(&dirs) else {
+        return false;
+    };
+    let age = SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or(Duration::from_secs(0));
+    if age > Duration::from_secs(LOG_FRESHNESS_SECS) {
+        return false;
+    }
+    let Some(tail) = read_tail(&path, LOG_TAIL_BYTES) else {
+        return false;
+    };
+    parse_webrtc_stream_active(&tail)
+}
+
+fn parse_webrtc_stream_active(log_tail: &str) -> bool {
+    let mut active = false;
+    for line in log_tail.lines() {
+        if is_webrtc_stream_stop_line(line) {
+            active = false;
+        } else if is_webrtc_stream_active_line(line) {
+            active = true;
+        }
+    }
+    active
+}
+
+fn is_webrtc_stream_active_line(line: &str) -> bool {
+    line.contains("Loopback audio received frames:")
+        || line.contains("Outbound screen share stats")
+        || line.contains("[stream] Outbound audio stats")
+        || line.contains("Audio stream: game,")
+        || line.contains("Graphics capture display frame wanted")
+        || line.contains("[RTCControlSocket(stream)]")
+}
+
+fn is_webrtc_stream_stop_line(line: &str) -> bool {
+    line.contains("Application loopback capture stopped")
+        || line.contains("CaptureBroker: destroying capture")
+        || line.contains("Stopping graphics capture")
+        || line.contains("stream)] Destroy RTCConnection")
+}
+
+#[cfg(target_os = "windows")]
+fn detect_discord_stream_window() -> bool {
     use std::ffi::c_void;
 
     type Hwnd = *mut c_void;
@@ -155,7 +273,8 @@ fn detect_discord_streaming() -> bool {
         if ok == 0 {
             return 1;
         }
-        let exe_path = String::from_utf16_lossy(&path_buf[..path_len as usize]).to_ascii_lowercase();
+        let exe_path =
+            String::from_utf16_lossy(&path_buf[..path_len as usize]).to_ascii_lowercase();
         let is_discord = exe_path.ends_with("\\discord.exe")
             || exe_path.ends_with("\\discordptb.exe")
             || exe_path.ends_with("\\discordcanary.exe");
@@ -164,13 +283,13 @@ fn detect_discord_streaming() -> bool {
         }
 
         let mut title_buf = [0u16; 256];
-        let title_len = unsafe {
-            GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32)
-        };
+        let title_len =
+            unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
         if title_len <= 0 {
             return 1;
         }
-        let title = String::from_utf16_lossy(&title_buf[..title_len as usize]).to_ascii_lowercase();
+        let title =
+            String::from_utf16_lossy(&title_buf[..title_len as usize]).to_ascii_lowercase();
         if is_discord_stream_window_title(&title) {
             state.found_stream = true;
             return 0;
@@ -188,7 +307,7 @@ fn detect_discord_streaming() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn detect_discord_streaming() -> bool {
+fn detect_discord_stream_window() -> bool {
     false
 }
 
@@ -213,5 +332,19 @@ mod tests {
         assert!(is_discord_stream_window_title("discord popout"));
         assert!(is_discord_stream_window_title("go live"));
         assert!(!is_discord_stream_window_title("#general - discord"));
+    }
+
+    #[test]
+    fn detects_active_and_stopped_webrtc_streams() {
+        let active_log = "\
+[2026-12-13 22:37:23.311] [19416] (loopback_controller.cpp:562): Loopback audio received frames: 480\n\
+[2026-12-13 22:37:24.830] [28540] (connection.cpp:1498): [stream] Outbound screen share stats for user: 123\n";
+        assert!(parse_webrtc_stream_active(active_log));
+
+        let stopped_log = "\
+[2026-12-13 22:37:23.311] [19416] (loopback_controller.cpp:562): Loopback audio received frames: 480\n\
+[2026-12-13 22:37:27.300] [10164] (loopback_controller.cpp:368): Application loopback capture stopped for pid 1\n\
+[2026-12-13 22:37:27.806] [4904] JS console: [RTCConnection(1581496008192565278, stream)] Destroy RTCConnection\n";
+        assert!(!parse_webrtc_stream_active(stopped_log));
     }
 }
