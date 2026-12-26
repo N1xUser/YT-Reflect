@@ -219,7 +219,10 @@ fn edge_blur(v: VertexOut) -> @location(0) vec4<f32> {
     let uv = clamp((v.position.xy - u.source.xy) / u.source.zw, vec2<f32>(0.001), vec2<f32>(0.999));
     let local_y = clamp((v.position.y - u.rect.y) / max(u.rect.w, 1.0), 0.0, 1.0);
     var fade = 1.0;
-    if (u.extra.w > 0.5) {
+    if (u.extra.w > 1.5) {
+        let local_x = clamp((v.position.x - u.rect.x) / max(u.rect.z * u.extra.y, 1.0), 0.0, 1.0);
+        fade = smoothstep(0.0, 1.0, local_x);
+    } else if (u.extra.w > 0.5) {
         fade = 1.0 - smoothstep(0.0, 1.0, local_y);
     } else if (u.extra.w < -0.5) {
         fade = smoothstep(0.0, 1.0, local_y);

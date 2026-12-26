@@ -1,15 +1,22 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::{self, JoinHandle};
 
+use serde::{Deserialize, Serialize};
 use yt_reflect_domain::equalizer::{DolbyAtmosMode, EqualizerPreset};
 use yt_reflect_domain::queue::Queue;
-use yt_reflect_ui::{AppBackgroundConfig, AudioQualityPref, GlassConfig, LyricsConfig, PlayerConfig};
-use serde::{Deserialize, Serialize};
+use yt_reflect_ui::{
+    AppBackgroundConfig, AudioQualityPref, GlassConfig, LyricsConfig, PlayerConfig,
+};
 
-const SETTINGS_MAX: u64 = 2 * 1024 * 1024;
+const SETTINGS_MAX: u64 = 32 * 1024 * 1024;
 const MAX_RECENT_TRACKS: usize = 64;
 const MAX_RECENT_SEARCHES: usize = 24;
+const MAX_SESSION_TRACKS: usize = 200;
+pub const MIN_FPS: u32 = 30;
+pub const MAX_FPS: u32 = 300;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,10 +26,27 @@ pub struct SavedTrack {
     pub artist: String,
     pub artist_id: Option<String>,
     pub album: String,
+    pub album_id: Option<String>,
     pub duration_secs: Option<u64>,
     pub thumbnail_url: Option<String>,
     pub explicit: bool,
     pub is_video: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownloadedTrack {
+    pub track: SavedTrack,
+    pub path: PathBuf,
+    pub loudness_db_x100: Option<i32>,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HiddenItem {
+    pub id: String,
+    pub title: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,6 +82,15 @@ pub struct Preferences {
     pub sidebar_collapsed: bool,
     pub shuffle: bool,
     pub show_ytm_banner: bool,
+    /// Zero follows the monitor.
+    pub max_fps: u32,
+    pub autoplay: bool,
+    pub disliked_ids: Vec<String>,
+    pub hidden: Vec<HiddenItem>,
+    pub hide_recommended_albums: bool,
+    pub downloads: Vec<DownloadedTrack>,
+    pub session: Vec<SavedTrack>,
+    pub session_index: usize,
 }
 
 impl Default for Preferences {
@@ -93,6 +126,14 @@ impl Default for Preferences {
             sidebar_collapsed: false,
             shuffle: false,
             show_ytm_banner: true,
+            max_fps: 0,
+            autoplay: true,
+            disliked_ids: Vec::new(),
+            hidden: Vec::new(),
+            hide_recommended_albums: false,
+            downloads: Vec::new(),
+            session: Vec::new(),
+            session_index: 0,
         }
     }
 }
@@ -115,22 +156,15 @@ impl Preferences {
         prefs.crossfade_ms = prefs.crossfade_ms.min(6000);
         prefs.recently_played.truncate(MAX_RECENT_TRACKS);
         prefs.recent_searches.truncate(MAX_RECENT_SEARCHES);
+        if prefs.max_fps != 0 {
+            prefs.max_fps = prefs.max_fps.clamp(MIN_FPS, MAX_FPS);
+        }
+        prefs.downloads.retain(|item| item.path.is_file());
         Ok(prefs)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        fs::create_dir_all(directory)?;
-        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = File::create(&temporary)?;
-        serde_json::to_writer(&mut file, self)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        File::open(directory)?.sync_all()?;
-        Ok(())
+        write_settings(path, &serde_json::to_vec(self)?)
     }
 
     pub fn is_liked(&self, id: &str) -> bool {
@@ -142,9 +176,59 @@ impl Preferences {
             self.liked_ids.remove(pos);
             false
         } else {
+            self.disliked_ids.retain(|item| item != id);
             self.liked_ids.push(id.to_owned());
             true
         }
+    }
+
+    pub fn is_disliked(&self, id: &str) -> bool {
+        self.disliked_ids.iter().any(|item| item == id)
+    }
+
+    /// A song is liked or disliked, never both.
+    pub fn toggle_dislike(&mut self, id: &str) -> bool {
+        if let Some(pos) = self.disliked_ids.iter().position(|item| item == id) {
+            self.disliked_ids.remove(pos);
+            return false;
+        }
+        self.liked_ids.retain(|item| item != id);
+        self.disliked_ids.push(id.to_owned());
+        true
+    }
+
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden.iter().any(|item| item.id == id)
+    }
+
+    pub fn hide(&mut self, id: &str, title: &str) {
+        if !id.is_empty() && !self.is_hidden(id) {
+            self.hidden.push(HiddenItem {
+                id: id.to_owned(),
+                title: title.to_owned(),
+            });
+        }
+    }
+
+    pub fn download(&self, id: &str) -> Option<&DownloadedTrack> {
+        self.downloads.iter().find(|item| item.track.id == id)
+    }
+
+    pub fn record_session(&mut self, tracks: Vec<SavedTrack>, current: usize) {
+        // Keep the current song and what follows it when the queue is very long.
+        let skipped = if tracks.len() > MAX_SESSION_TRACKS {
+            current
+                .saturating_sub(20)
+                .min(tracks.len() - MAX_SESSION_TRACKS)
+        } else {
+            0
+        };
+        self.session = tracks
+            .into_iter()
+            .skip(skipped)
+            .take(MAX_SESSION_TRACKS)
+            .collect();
+        self.session_index = current - skipped.min(current);
     }
 
     pub fn is_starred_artist(&self, id: &str) -> bool {
@@ -182,6 +266,70 @@ impl Preferences {
     }
 }
 
+/// Songs are saved here with readable names, so other players can open them as well.
+pub fn downloads_directory(ephemeral: bool) -> PathBuf {
+    match location().filter(|_| !ephemeral) {
+        Some(settings) => settings.with_file_name("Downloads"),
+        None => std::env::temp_dir().join("YT-Reflect-Downloads"),
+    }
+}
+
+fn write_settings(path: &Path, settings: &[u8]) -> io::Result<()> {
+    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(directory)?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = File::create(&temporary)?;
+    file.write_all(settings)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)?;
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+/// Saves the settings without making the window wait for the disk.
+#[derive(Default)]
+pub struct Saver {
+    worker: Option<(Sender<Vec<u8>>, JoinHandle<()>)>,
+}
+
+impl Saver {
+    pub fn save(&mut self, prefs: &Preferences, path: &Path) -> io::Result<()> {
+        let settings = serde_json::to_vec(prefs)?;
+        if self.worker.is_none() {
+            let (sender, receiver) = channel::<Vec<u8>>();
+            let path = path.to_owned();
+            let thread = thread::Builder::new()
+                .name("Settings".into())
+                .spawn(move || {
+                    while let Ok(mut settings) = receiver.recv() {
+                        // Only the latest settings matter.
+                        while let Ok(newer) = receiver.try_recv() {
+                            settings = newer;
+                        }
+                        if let Err(error) = write_settings(&path, &settings) {
+                            eprintln!("Could not save settings: {error}");
+                        }
+                    }
+                })?;
+            self.worker = Some((sender, thread));
+        }
+        if let Some((sender, _)) = &self.worker {
+            let _ = sender.send(settings);
+        }
+        Ok(())
+    }
+
+    /// Waits until everything is on the disk.
+    pub fn finish(&mut self) {
+        if let Some((sender, thread)) = self.worker.take() {
+            drop(sender);
+            let _ = thread.join();
+        }
+    }
+}
+
 pub fn location() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let directory = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -205,5 +353,38 @@ mod tests {
         let legacy_json = r#"{"player_config":{"layout":"Squared","full_bleed":false}}"#;
         let prefs: Preferences = serde_json::from_str(legacy_json).expect("legacy json");
         assert!(!prefs.player_config.video_enabled);
+        assert!(prefs.autoplay);
+        assert_eq!(prefs.max_fps, 0);
+    }
+
+    #[test]
+    fn likes_and_dislikes_exclude_each_other() {
+        let mut prefs = Preferences::default();
+        assert!(prefs.toggle_like("a"));
+        assert!(prefs.toggle_dislike("a"));
+        assert!(!prefs.is_liked("a") && prefs.is_disliked("a"));
+        assert!(prefs.toggle_like("a"));
+        assert!(prefs.is_liked("a") && !prefs.is_disliked("a"));
+        assert!(prefs.toggle_dislike("a"));
+        assert!(!prefs.toggle_dislike("a"));
+        assert!(!prefs.is_liked("a") && !prefs.is_disliked("a"));
+    }
+
+    #[test]
+    fn long_sessions_keep_the_current_song() {
+        let mut prefs = Preferences::default();
+        let tracks = |count: usize| {
+            (0..count)
+                .map(|i| SavedTrack {
+                    id: i.to_string(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        for (count, current) in [(3, 1), (500, 0), (500, 250), (500, 499)] {
+            prefs.record_session(tracks(count), current);
+            assert!(prefs.session.len() <= MAX_SESSION_TRACKS);
+            assert_eq!(prefs.session[prefs.session_index].id, current.to_string());
+        }
     }
 }

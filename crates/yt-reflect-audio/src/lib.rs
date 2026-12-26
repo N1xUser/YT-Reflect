@@ -1,9 +1,10 @@
 mod atmos;
 mod decode;
 mod eq;
-mod opus;
 mod live;
+mod opus;
 pub use live::ffmpeg;
+mod spectrum;
 mod stream;
 
 use std::path::{Path, PathBuf};
@@ -13,17 +14,20 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use yt_reflect_domain::equalizer::DolbyAtmosMode;
-use yt_reflect_domain::{crossfade_duration_ms, crossfade_gains};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, OutputCallbackInfo, SampleFormat, SizedSample};
 use decode::{LocalDecoder, nanos};
 use rtrb::{Consumer, Producer, RingBuffer};
+use yt_reflect_domain::equalizer::DolbyAtmosMode;
+use yt_reflect_domain::{crossfade_duration_ms, crossfade_gains};
 
 pub use decode::{AudioCodec, TrackInfo};
-pub use stream::StreamSource;
+pub use spectrum::BANDS as SPECTRUM_BANDS;
+pub use stream::{StreamRefresh, StreamSource, download};
 
-const CAPACITY: usize = 8192;
+const CAPACITY: usize = 12_288;
+/// After running dry, wait for this much audio so playback does not stutter frame by frame.
+const REFILL_FRAMES: usize = 4096;
 const VOID: u64 = u64::MAX;
 
 pub enum Event {
@@ -33,7 +37,7 @@ pub enum Event {
 }
 
 enum MediaInput {
-    File(PathBuf),
+    File(PathBuf, Option<i32>),
     Url(StreamSource),
 }
 
@@ -42,12 +46,12 @@ enum Command {
         request: u64,
         source: MediaInput,
         position_ns: u64,
-        play: bool,
         cancel: Arc<AtomicBool>,
     },
     Seek {
         request: u64,
         position_ns: u64,
+        ticket: u64,
     },
     Prepare {
         request: u64,
@@ -56,6 +60,8 @@ enum Command {
         fade_ms: u64,
         cancel: Arc<AtomicBool>,
     },
+    DropPrepared(u64),
+    PlayPrepared(u64),
     Equalizer([f32; 10]),
     DolbyAtmos(bool, DolbyAtmosMode),
     OutputDevice(Option<String>),
@@ -130,6 +136,7 @@ pub struct Snapshot {
     pub bitrate_kbps: u32,
     pub sample_rate_hz: u32,
     pub underruns: u64,
+    pub buffered: f32,
 }
 
 impl Snapshot {
@@ -154,6 +161,7 @@ impl Snapshot {
 }
 
 struct Clock {
+    scope: spectrum::Scope,
     started: Instant,
     generation: AtomicU64,
     timeline_revision: AtomicU64,
@@ -191,11 +199,19 @@ struct Clock {
     paused_time: AtomicU64,
     underruns: AtomicU64,
     device_lost: AtomicBool,
+    play_when_ready: AtomicBool,
+    buffered: AtomicU32,
+    /// Generation whose last frame is already queued.
+    queued_end: AtomicU64,
+    seek_tickets: AtomicU64,
+    seek_request: AtomicU64,
+    seek_target: AtomicU64,
 }
 
 impl Clock {
     fn new() -> Self {
         Self {
+            scope: spectrum::Scope::new(),
             started: Instant::now(),
             generation: AtomicU64::new(0),
             timeline_revision: AtomicU64::new(0),
@@ -233,7 +249,34 @@ impl Clock {
             paused_time: AtomicU64::new(VOID),
             underruns: AtomicU64::new(0),
             device_lost: AtomicBool::new(false),
+            play_when_ready: AtomicBool::new(false),
+            buffered: AtomicU32::new(0),
+            queued_end: AtomicU64::new(VOID),
+            seek_tickets: AtomicU64::new(0),
+            seek_request: AtomicU64::new(0),
+            seek_target: AtomicU64::new(VOID),
         }
+    }
+
+    fn begin_seek(&self, request: u64, position: u64) -> u64 {
+        self.seek_request.store(request, Ordering::Relaxed);
+        self.seek_target.store(position, Ordering::Release);
+        self.seek_tickets.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn seek_superseded(&self, ticket: u64) -> bool {
+        self.seek_tickets.load(Ordering::Acquire) != ticket
+    }
+
+    fn finish_seek(&self, ticket: u64) {
+        if !self.seek_superseded(ticket) {
+            self.seek_target.store(VOID, Ordering::Release);
+        }
+    }
+
+    fn cancel_seek(&self) {
+        self.seek_tickets.fetch_add(1, Ordering::AcqRel);
+        self.seek_target.store(VOID, Ordering::Release);
     }
 
     fn now(&self) -> u64 {
@@ -256,6 +299,11 @@ impl Clock {
         self.fallback_bitrate.store(bitrate_kbps, Ordering::Relaxed);
         self.fallback_sample_rate
             .store(sample_rate_hz, Ordering::Relaxed);
+    }
+
+    fn set_fallback_track(&self, track: &TrackStamp) {
+        self.duration.store(track.duration, Ordering::Release);
+        self.set_fallback_telemetry(track.codec, track.bitrate_kbps, track.sample_rate_hz);
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -320,6 +368,12 @@ impl Clock {
             }
             break;
         }
+        // Until the decoder has moved, report where the listener asked to go.
+        let target = self.seek_target.load(Ordering::Acquire);
+        if target != VOID && self.seek_request.load(Ordering::Relaxed) == request {
+            position = target;
+            ended = false;
+        }
         let starting = self.published_generation.load(Ordering::Acquire) != generation;
         let buffering = self.buffering.load(Ordering::Acquire)
             || (starting && self.io_buffering.load(Ordering::Acquire));
@@ -336,6 +390,7 @@ impl Clock {
             bitrate_kbps,
             sample_rate_hz,
             underruns: self.underruns.load(Ordering::Relaxed),
+            buffered: self.buffered.load(Ordering::Relaxed) as f32 / 1000.0,
         }
     }
 }
@@ -373,12 +428,25 @@ impl Audio {
     }
 
     pub fn load(&self, request: u64, path: PathBuf, position_ns: u64, play: bool) -> bool {
+        self.load_file(request, path, None, position_ns, play)
+    }
+
+    /// Plays a file whose loudness is known, so it sounds as loud as the same song streamed.
+    pub fn load_file(
+        &self,
+        request: u64,
+        path: PathBuf,
+        loudness_db_x100: Option<i32>,
+        position_ns: u64,
+        play: bool,
+    ) -> bool {
         let cancel = self.replace_cancel();
+        self.clock.cancel_seek();
+        self.clock.play_when_ready.store(play, Ordering::Release);
         self.send(Command::Load {
             request,
-            source: MediaInput::File(path),
+            source: MediaInput::File(path, loudness_db_x100),
             position_ns,
-            play,
             cancel,
         })
     }
@@ -391,31 +459,60 @@ impl Audio {
         play: bool,
     ) -> bool {
         let cancel = self.replace_cancel();
+        self.clock.cancel_seek();
+        self.clock.play_when_ready.store(play, Ordering::Release);
         self.send(Command::Load {
             request,
             source: MediaInput::Url(source),
             position_ns,
-            play,
             cancel,
         })
     }
 
     pub fn seek(&self, request: u64, position_ns: u64) -> bool {
-        self.send(Command::Seek {
+        let ticket = self.clock.begin_seek(request, position_ns);
+        let sent = self.send(Command::Seek {
             request,
             position_ns,
-        })
+            ticket,
+        });
+        if !sent {
+            self.clock.finish_seek(ticket);
+        }
+        sent
     }
 
     pub fn prepare(&self, from: u64, request: u64, path: PathBuf, fade_ms: u64) -> bool {
+        self.prepare_file(from, request, path, None, fade_ms)
+    }
+
+    pub fn prepare_file(
+        &self,
+        from: u64,
+        request: u64,
+        path: PathBuf,
+        loudness_db_x100: Option<i32>,
+        fade_ms: u64,
+    ) -> bool {
         let cancel = self.current_cancel();
         self.send(Command::Prepare {
             request,
             from,
-            source: MediaInput::File(path),
+            source: MediaInput::File(path, loudness_db_x100),
             fade_ms,
             cancel,
         })
+    }
+
+    /// Forgets a prepared track that is no longer the next one.
+    pub fn drop_prepared(&self, request: u64) -> bool {
+        self.send(Command::DropPrepared(request))
+    }
+
+    /// Switches to a prepared track right away instead of waiting for the current one to end.
+    pub fn play_prepared(&self, request: u64) -> bool {
+        self.clock.cancel_seek();
+        self.send(Command::PlayPrepared(request))
     }
 
     pub fn prepare_url(&self, from: u64, request: u64, source: StreamSource, fade_ms: u64) -> bool {
@@ -437,6 +534,7 @@ impl Audio {
         } else {
             self.clock.paused_time.store(VOID, Ordering::Relaxed);
         }
+        self.clock.play_when_ready.store(playing, Ordering::Release);
         self.clock.playing.store(playing, Ordering::Release);
         self.send(Command::Wake);
     }
@@ -478,6 +576,8 @@ impl Audio {
 
     pub fn stop(&self) {
         let _ = self.replace_cancel();
+        self.clock.cancel_seek();
+        self.clock.play_when_ready.store(false, Ordering::Release);
         self.clock.playing.store(false, Ordering::Release);
         self.clock.paused_time.store(VOID, Ordering::Relaxed);
         self.send(Command::Stop);
@@ -511,6 +611,11 @@ impl Audio {
 
     pub fn snapshot(&self) -> Snapshot {
         self.clock.snapshot()
+    }
+
+    /// How loud each frequency band is right now, from zero to one, before the volume control.
+    pub fn spectrum(&self) -> [f32; spectrum::BANDS] {
+        self.clock.scope.bands()
     }
 
     pub fn shutdown(&mut self) {
@@ -597,12 +702,14 @@ struct Deck {
     initialized: bool,
     done: bool,
     generation: u64,
+    buffered: Arc<AtomicU32>,
 }
 
 impl Deck {
-    fn new(decoder: PlaybackDecoder, base_ns: u64, generation: u64, track: TrackStamp) -> Self {
+    fn new(opened: Opened, base_ns: u64, generation: u64, track: TrackStamp) -> Self {
         Self {
-            decoder,
+            decoder: opened.decoder,
+            buffered: opened.buffered,
             track,
             base_ns,
             frames: 0,
@@ -712,25 +819,124 @@ fn next_mixed(
     Ok(frame)
 }
 
+struct Opened {
+    decoder: PlaybackDecoder,
+    info: TrackInfo,
+    normalization_gain: f32,
+    buffered: Arc<AtomicU32>,
+    position_ns: u64,
+}
+
+impl Opened {
+    fn track(&self, request: u64) -> TrackStamp {
+        TrackStamp {
+            request,
+            duration: self.info.duration_ns.unwrap_or(VOID),
+            codec: self.info.codec,
+            bitrate_kbps: self.info.bitrate_kbps.unwrap_or(0),
+            sample_rate_hz: self.info.sample_rate,
+            normalization_gain: self.normalization_gain,
+        }
+    }
+}
+
+/// Opens media away from the decoder thread, so the current song never waits for the network.
+fn spawn_open(
+    source: MediaInput,
+    position_ns: u64,
+    buffering: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+) -> Receiver<Result<Opened, String>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let failed = tx.clone();
+    let spawned = thread::Builder::new()
+        .name("yt-reflect-open".into())
+        .spawn(move || {
+            let opened = open_input(&source, buffering, cancel).map(|mut opened| {
+                let position = position_ns.min(opened.info.duration_ns.unwrap_or(VOID));
+                if position > 0 {
+                    opened.position_ns = opened.decoder.seek(position).unwrap_or(0);
+                }
+                opened
+            });
+            let _ = tx.send(opened);
+        });
+    if let Err(error) = spawned {
+        let _ = failed.send(Err(error.to_string()));
+    }
+    rx
+}
+
+fn poll_open(rx: &Receiver<Result<Opened, String>>) -> Option<Result<Opened, String>> {
+    match rx.try_recv() {
+        Ok(result) => Some(result),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err("The audio could not be opened".into())),
+    }
+}
+
+struct PendingLoad {
+    request: u64,
+    generation: u64,
+    seek: Option<(u64, u64)>,
+    result: Receiver<Result<Opened, String>>,
+}
+
+struct PendingPrepare {
+    request: u64,
+    from: u64,
+    fade_ms: u64,
+    result: Receiver<Result<Opened, String>>,
+}
+
 fn open_input(
     source: &MediaInput,
     buffering: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-) -> Result<(PlaybackDecoder, TrackInfo), String> {
+) -> Result<Opened, String> {
+    let normalization_gain = match source {
+        MediaInput::Url(stream) => youtube_normalization_gain(stream.loudness_db_x100),
+        MediaInput::File(_, loudness_db_x100) => youtube_normalization_gain(*loudness_db_x100),
+    };
+    let buffered = Arc::new(AtomicU32::new(match source {
+        MediaInput::File(..) => 1000,
+        MediaInput::Url(_) => 0,
+    }));
     let (decoder, info) = match source {
-        MediaInput::File(path) => LocalDecoder::open(path),
-        MediaInput::Url(stream) if stream.mime_type.as_deref() == Some("application/vnd.apple.mpegurl") => {
+        MediaInput::File(path, _) => LocalDecoder::open(path),
+        MediaInput::Url(stream)
+            if stream.mime_type.as_deref() == Some("application/vnd.apple.mpegurl") =>
+        {
             let decoder = live::LiveAudio::open(stream, cancel)?;
-            return Ok((PlaybackDecoder::Live(decoder), TrackInfo {
-                sample_rate: live::RATE,
-                channels: 2,
-                codec: AudioCodec::Aac,
-                ..Default::default()
-            }));
+            return Ok(Opened {
+                decoder: PlaybackDecoder::Live(decoder),
+                info: TrackInfo {
+                    sample_rate: live::RATE,
+                    channels: 2,
+                    codec: AudioCodec::Aac,
+                    ..Default::default()
+                },
+                normalization_gain,
+                buffered,
+                position_ns: 0,
+            });
         }
-        MediaInput::Url(stream) => LocalDecoder::open_url(stream, buffering, cancel),
+        MediaInput::Url(stream) => {
+            LocalDecoder::open_url(stream, buffering, cancel, Arc::clone(&buffered))
+        }
     }?;
-    Ok((PlaybackDecoder::File(decoder), info))
+    Ok(Opened {
+        decoder: PlaybackDecoder::File(decoder),
+        info,
+        normalization_gain,
+        buffered,
+        position_ns: 0,
+    })
+}
+
+fn can_prepare(active: Option<&Deck>, standby: Option<&Upcoming>, from: u64) -> bool {
+    active.is_some_and(|deck| deck.track.request == from && !deck.done)
+        && standby.is_none_or(|next| next.deck.frames == 0)
 }
 
 fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
@@ -745,10 +951,13 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
     let mut atmos_enabled = false;
     let mut atmos_mode = DolbyAtmosMode::Dynamic;
     let mut preferred_device: Option<String> = None;
+    let mut loading: Option<PendingLoad> = None;
+    let mut preparing: Option<PendingPrepare> = None;
     loop {
-        let event = if output.is_some() {
-            let interval = if clock.playing.load(Ordering::Acquire) {
-                12
+        let opening = loading.is_some() || preparing.is_some();
+        let event = if output.is_some() || opening {
+            let interval = if clock.playing.load(Ordering::Acquire) || opening {
+                8
             } else {
                 120
             };
@@ -769,7 +978,6 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                     request: id,
                     source,
                     position_ns,
-                    play,
                     cancel,
                 } => {
                     if cancel.load(Ordering::Acquire) {
@@ -778,62 +986,25 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                     request = id;
                     deck = None;
                     standby = None;
+                    preparing = None;
                     clock.playing.store(false, Ordering::Release);
-                    let generation = clock.restart(0, request);
+                    clock.buffered.store(0, Ordering::Relaxed);
+                    let generation = clock.restart(position_ns, request);
+                    clock.duration.store(VOID, Ordering::Release);
                     clock.set_fallback_telemetry(AudioCodec::Unknown, 0, 0);
                     equalizer.clear_history();
                     atmos.reset();
-                    let track_norm_gain = match &source {
-                        MediaInput::Url(stream) => youtube_normalization_gain(stream.loudness_db_x100),
-                        MediaInput::File(_) => 1.0,
-                    };
-                    let result = open_input(&source, Arc::clone(&clock.io_buffering), cancel)
-                        .and_then(|(mut decoder, info)| {
-                            let clamped = position_ns.min(info.duration_ns.unwrap_or(VOID));
-                            let position = if clamped > 0 {
-                                decoder.seek(clamped).unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            if output.is_none() {
-                                output = Some(open_output(
-                                    Arc::clone(&clock),
-                                    preferred_device.as_deref(),
-                                )?);
-                            }
-                            let bitrate = info.bitrate_kbps.unwrap_or(0);
-                            clock
-                                .duration
-                                .store(info.duration_ns.unwrap_or(VOID), Ordering::Release);
-                            clock.fallback_position.store(position, Ordering::Release);
-                            clock.set_fallback_telemetry(info.codec, bitrate, info.sample_rate);
-                            clock
-                                .normalization_gain
-                                .store(track_norm_gain.to_bits(), Ordering::Release);
-                            deck = Some(Deck::new(
-                                decoder,
-                                position,
-                                generation,
-                                TrackStamp {
-                                    request,
-                                    duration: info.duration_ns.unwrap_or(VOID),
-                                    codec: info.codec,
-                                    bitrate_kbps: bitrate,
-                                    sample_rate_hz: info.sample_rate,
-                                    normalization_gain: track_norm_gain,
-                                },
-                            ));
-                            clock.playing.store(play, Ordering::Release);
-                            Ok(info)
-                        });
-                    match result {
-                        Ok(info) => publish(Event::Loaded { request, info }),
-                        Err(message) => {
-                            clock.duration.store(VOID, Ordering::Release);
-                            clock.io_buffering.store(false, Ordering::Release);
-                            publish(Event::Failed { request, message });
-                        }
-                    }
+                    loading = Some(PendingLoad {
+                        request,
+                        generation,
+                        seek: None,
+                        result: spawn_open(
+                            source,
+                            position_ns,
+                            Arc::clone(&clock.io_buffering),
+                            cancel,
+                        ),
+                    });
                 }
                 Command::Prepare {
                     request,
@@ -842,40 +1013,13 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                     fade_ms,
                     cancel,
                 } => {
-                    if let Some(current) = &deck
-                        && current.track.request == from
-                        && !current.done
-                        && standby.as_ref().is_none_or(|next| next.deck.frames == 0)
-                    {
-                        let bg_buffering = Arc::new(AtomicBool::new(false));
-                        match open_input(&source, bg_buffering, cancel) {
-                            Ok((decoder, info)) => {
-                                let outgoing = (current.track.duration != VOID)
-                                    .then_some(current.track.duration / 1_000_000);
-                                let limited = crossfade_duration_ms(fade_ms, outgoing)
-                                    .min(info.duration_ns.map_or(VOID, |ns| ns / 3_000_000));
-                                let track_norm_gain = match &source {
-                                    MediaInput::Url(stream) => {
-                                        youtube_normalization_gain(stream.loudness_db_x100)
-                                    }
-                                    MediaInput::File(_) => 1.0,
-                                };
-                                let track = TrackStamp {
-                                    request,
-                                    duration: info.duration_ns.unwrap_or(VOID),
-                                    codec: info.codec,
-                                    bitrate_kbps: info.bitrate_kbps.unwrap_or(0),
-                                    sample_rate_hz: info.sample_rate,
-                                    normalization_gain: track_norm_gain,
-                                };
-                                standby = Some(Upcoming {
-                                    deck: Deck::new(decoder, 0, current.generation, track),
-                                    fade_ns: limited.saturating_mul(1_000_000),
-                                });
-                                publish(Event::Prepared { request, info });
-                            }
-                            Err(message) => publish(Event::Failed { request, message }),
-                        }
+                    if can_prepare(deck.as_ref(), standby.as_ref(), from) {
+                        preparing = Some(PendingPrepare {
+                            request,
+                            from,
+                            fade_ms,
+                            result: spawn_open(source, 0, Arc::new(AtomicBool::new(false)), cancel),
+                        });
                     } else {
                         publish(Event::Failed {
                             request,
@@ -883,16 +1027,62 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                         });
                     }
                 }
+                Command::DropPrepared(id) => {
+                    if standby
+                        .as_ref()
+                        .is_some_and(|next| next.deck.track.request == id)
+                    {
+                        standby = None;
+                    }
+                    if preparing.as_ref().is_some_and(|next| next.request == id) {
+                        preparing = None;
+                    }
+                }
+                Command::PlayPrepared(id) => {
+                    if standby
+                        .as_ref()
+                        .is_some_and(|next| next.deck.track.request == id)
+                        && let Some(next) = standby.take()
+                    {
+                        let mut next = next.deck;
+                        // A crossfade may already have consumed its beginning.
+                        let rate = output
+                            .as_ref()
+                            .map_or(48_000, |output: &Output| output.rate);
+                        next.base_ns = next.base_ns.saturating_add(nanos(next.frames, rate));
+                        next.frames = 0;
+                        request = id;
+                        clock.set_fallback_track(&next.track);
+                        next.generation = clock.restart(next.base_ns, id);
+                        clock
+                            .normalization_gain
+                            .store(next.track.normalization_gain.to_bits(), Ordering::Release);
+                        equalizer.clear_history();
+                        atmos.reset();
+                        deck = Some(next);
+                        clock.paused_time.store(VOID, Ordering::Relaxed);
+                        clock.play_when_ready.store(true, Ordering::Release);
+                        clock.playing.store(true, Ordering::Release);
+                    }
+                }
                 Command::Seek {
                     request,
                     position_ns,
+                    ticket,
                 } => {
-                    if let Some(deck) = &mut deck
+                    if clock.seek_superseded(ticket) {
+                        continue;
+                    }
+                    if let Some(pending) = &mut loading {
+                        pending.seek =
+                            (pending.request == request).then_some((position_ns, ticket));
+                    } else if let Some(deck) = &mut deck
                         && deck.track.request == request
                     {
                         let position = position_ns.min(deck.track.duration);
                         match deck.decoder.seek(position) {
                             Ok(actual) => {
+                                clock.set_fallback_track(&deck.track);
                                 let generation = clock.restart(actual, request);
                                 deck.reset(actual, generation);
                                 equalizer.clear_history();
@@ -907,11 +1097,17 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                             }
                             Err(message) => publish(Event::Failed { request, message }),
                         }
+                        clock.finish_seek(ticket);
+                    } else {
+                        clock.finish_seek(ticket);
                     }
                 }
                 Command::Stop => {
                     deck = None;
                     standby = None;
+                    loading = None;
+                    preparing = None;
+                    clock.buffered.store(0, Ordering::Relaxed);
                     clock.playing.store(false, Ordering::Release);
                     clock.duration.store(VOID, Ordering::Release);
                     clock.set_fallback_telemetry(AudioCodec::Unknown, 0, 0);
@@ -935,6 +1131,78 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                 Command::Wake => {}
             }
         }
+        if let Some(result) = loading
+            .as_ref()
+            .and_then(|pending| poll_open(&pending.result))
+            && let Some(pending) = loading.take()
+        {
+            let request = pending.request;
+            let started = result.and_then(|mut opened| {
+                if output.is_none() {
+                    output = Some(open_output(
+                        Arc::clone(&clock),
+                        preferred_device.as_deref(),
+                    )?);
+                }
+                if let Some((position, ticket)) = pending.seek {
+                    let position = position.min(opened.info.duration_ns.unwrap_or(VOID));
+                    opened.position_ns = opened.decoder.seek(position).unwrap_or(0);
+                    clock.finish_seek(ticket);
+                }
+                let track = opened.track(request);
+                let position = opened.position_ns;
+                let info = std::mem::take(&mut opened.info);
+                clock.fallback_position.store(position, Ordering::Release);
+                clock.set_fallback_track(&track);
+                clock
+                    .normalization_gain
+                    .store(track.normalization_gain.to_bits(), Ordering::Release);
+                deck = Some(Deck::new(opened, position, pending.generation, track));
+                let play = clock.play_when_ready.load(Ordering::Acquire);
+                clock.playing.store(play, Ordering::Release);
+                Ok(info)
+            });
+            match started {
+                Ok(info) => publish(Event::Loaded { request, info }),
+                Err(message) => {
+                    clock.cancel_seek();
+                    clock.duration.store(VOID, Ordering::Release);
+                    clock.io_buffering.store(false, Ordering::Release);
+                    publish(Event::Failed { request, message });
+                }
+            }
+        }
+        if let Some(result) = preparing
+            .as_ref()
+            .and_then(|pending| poll_open(&pending.result))
+            && let Some(pending) = preparing.take()
+        {
+            let request = pending.request;
+            let message = match result {
+                Ok(mut opened) if can_prepare(deck.as_ref(), standby.as_ref(), pending.from) => {
+                    let (outgoing, generation) = deck.as_ref().map_or((None, 0), |current| {
+                        let duration = current.track.duration;
+                        let outgoing = (duration != VOID).then_some(duration / 1_000_000);
+                        (outgoing, current.generation)
+                    });
+                    let fade_ms = crossfade_duration_ms(pending.fade_ms, outgoing)
+                        .min(opened.info.duration_ns.map_or(VOID, |ns| ns / 3_000_000));
+                    let track = opened.track(request);
+                    let info = std::mem::take(&mut opened.info);
+                    standby = Some(Upcoming {
+                        deck: Deck::new(opened, 0, generation, track),
+                        fade_ns: fade_ms.saturating_mul(1_000_000),
+                    });
+                    publish(Event::Prepared { request, info });
+                    None
+                }
+                Ok(_) => Some("The active track already changed".into()),
+                Err(message) => Some(message),
+            };
+            if let Some(message) = message {
+                publish(Event::Failed { request, message });
+            }
+        }
         if clock.device_lost.swap(false, Ordering::AcqRel) {
             let snapshot = clock.snapshot();
             output = None;
@@ -942,6 +1210,9 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                 let result = open_output(Arc::clone(&clock), preferred_device.as_deref()).and_then(
                     |opened| {
                         let position = snapshot.position_ns;
+                        // Queued audio is lost with the device, so go back to what was heard.
+                        let position = current.decoder.seek(position)?;
+                        clock.set_fallback_track(&current.track);
                         let generation = clock.restart(position, current.track.request);
                         current.reset(position, generation);
                         if let Some(next) = &mut standby {
@@ -961,6 +1232,9 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
         if let (Some(output), Some(deck)) = (&mut output, &mut deck) {
             equalizer.update(output.rate, gains);
             atmos.configure(output.rate, atmos_enabled, atmos_mode);
+            clock
+                .buffered
+                .store(deck.buffered.load(Ordering::Relaxed), Ordering::Relaxed);
             let frames = output.producer.slots();
             for _ in 0..frames {
                 if deck.done {
@@ -972,8 +1246,12 @@ fn worker(rx: Receiver<Command>, clock: Arc<Clock>, publish: impl Fn(Event)) {
                             let eqed = equalizer.run(pcm);
                             atmos.run(eqed)
                         });
+                        let (generation, last) = (frame.generation, frame.stereo.is_none());
                         if output.producer.push(frame).is_err() {
                             break;
+                        }
+                        if last {
+                            clock.queued_end.store(generation, Ordering::Release);
                         }
                     }
                     Err(message) => {
@@ -1010,9 +1288,9 @@ fn open_output(clock: Arc<Clock>, preferred_device: Option<&str>) -> Result<Outp
     let host = cpal::default_host();
     let device = preferred_device
         .and_then(|target| {
-            host.output_devices().ok().and_then(|mut list| {
-                list.find(|dev| dev.name().ok().as_deref() == Some(target))
-            })
+            host.output_devices()
+                .ok()
+                .and_then(|mut list| list.find(|dev| dev.name().ok().as_deref() == Some(target)))
         })
         .or_else(|| host.default_output_device())
         .ok_or("No default audio device")?;
@@ -1049,9 +1327,15 @@ fn stream<S: SizedSample + FromSample<f32>>(
 ) -> Result<cpal::Stream, String> {
     let channels = usize::from(config.channels);
     let rate = config.sample_rate.0;
+    clock.scope.set_rate(rate);
     let on_error = Arc::clone(&clock);
     let mut gain = 0.0_f32;
     let mut finished_generation = VOID;
+    let mut starved = false;
+    let mut audible = false;
+    let mut current_generation = VOID;
+    let mut previous = [0.0_f32; 2];
+    let mut residual = [0.0_f32; 2];
     device
         .build_output_stream(
             config,
@@ -1100,16 +1384,25 @@ fn stream<S: SizedSample + FromSample<f32>>(
                 let mut handoff = None;
                 let mut ended_at = None;
                 let mut underflow = false;
-                let mut purge_budget = 1024;
+                let mut jumped =
+                    std::mem::replace(&mut current_generation, generation) != generation;
+                if jumped {
+                    starved = false;
+                }
+                while consumer.peek().is_ok_and(|p| p.generation != generation) {
+                    let _ = consumer.pop();
+                }
+                if starved
+                    && (consumer.slots() >= REFILL_FRAMES
+                        || clock.queued_end.load(Ordering::Acquire) == generation)
+                {
+                    starved = false;
+                }
                 for (index, frame) in data.chunks_mut(channels).enumerate() {
-                    while purge_budget > 0
-                        && consumer.peek().is_ok_and(|p| p.generation != generation)
-                    {
-                        let _ = consumer.pop();
-                        purge_budget -= 1;
-                    }
                     let mut stereo = [0.0; 2];
+                    let was_audible = std::mem::replace(&mut audible, false);
                     if playing
+                        && !starved
                         && finished_generation != generation
                         && consumer.peek().is_ok_and(|p| p.generation == generation)
                     {
@@ -1118,10 +1411,9 @@ fn stream<S: SizedSample + FromSample<f32>>(
                             if track.request != packet.track.request {
                                 handoff = Some((track, prior_end, audible_at));
                                 track = packet.track;
-                                clock.normalization_gain.store(
-                                    track.normalization_gain.to_bits(),
-                                    Ordering::Relaxed,
-                                );
+                                clock
+                                    .normalization_gain
+                                    .store(track.normalization_gain.to_bits(), Ordering::Relaxed);
                                 first = None;
                             }
                             match packet.stereo {
@@ -1130,6 +1422,8 @@ fn stream<S: SizedSample + FromSample<f32>>(
                                     prior_end = packet.position_ns.saturating_add(nanos(1, rate));
                                     last = Some(prior_end);
                                     stereo = samples;
+                                    audible = true;
+                                    clock.scope.push((samples[0] + samples[1]) * 0.5);
                                 }
                                 None => {
                                     first.get_or_insert((audible_at, packet.position_ns));
@@ -1142,7 +1436,18 @@ fn stream<S: SizedSample + FromSample<f32>>(
                         }
                     } else if playing && finished_generation != generation {
                         underflow = true;
+                        // A new position starts with whatever is ready; only a stall refills.
+                        starved = starved || same_epoch;
                     }
+                    if jumped || was_audible != audible {
+                        jumped = false;
+                        residual = [previous[0] - stereo[0], previous[1] - stereo[1]];
+                    }
+                    for (side, sample) in stereo.iter_mut().enumerate() {
+                        *sample += residual[side];
+                        residual[side] *= 0.994;
+                    }
+                    previous = stereo;
                     gain += (target - gain) * 0.022;
                     if frame.len() == 1 {
                         frame[0] = S::from_sample((stereo[0] + stereo[1]) * gain * 0.5);
@@ -1226,7 +1531,8 @@ pub fn inspect(path: &Path) -> Result<(TrackInfo, u64), String> {
 pub fn inspect_url(source: &StreamSource) -> Result<(TrackInfo, u64), String> {
     let buffering = Arc::new(AtomicBool::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
-    let (mut decoder, info) = LocalDecoder::open_url(source, buffering, cancel)?;
+    let (mut decoder, info) =
+        LocalDecoder::open_url(source, buffering, cancel, Default::default())?;
     let mut frames = 0;
     while decoder.next_frame()?.is_some() {
         frames += 1;
@@ -1406,7 +1712,8 @@ mod tests {
         let buffering = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let (mut decoder, _) =
-            LocalDecoder::open_url(&source, buffering, cancel).expect("open for seek");
+            LocalDecoder::open_url(&source, buffering, cancel, Default::default())
+                .expect("open for seek");
         let actual = decoder.seek(50_000_000).expect("seek to 50ms");
         assert!(actual >= 50_000_000);
         let mut remaining = 0u64;
@@ -1438,6 +1745,7 @@ mod tests {
             &source,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
+            Default::default(),
         )
         .unwrap();
         assert!(decoder.next_frame().unwrap().is_some());
@@ -1450,7 +1758,8 @@ mod tests {
 
     #[test]
     fn streams_and_decodes_live_youtube_audio() {
-        let client = yt_reflect_domain::innertube::InnertubeClient::new().expect("innertube client");
+        let client =
+            yt_reflect_domain::innertube::InnertubeClient::new().expect("innertube client");
         let resolved = client
             .resolve_audio_stream("dQw4w9WgXcQ")
             .expect("resolve live youtube stream");
@@ -1458,7 +1767,8 @@ mod tests {
         let buffering = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let (mut decoder, info) =
-            LocalDecoder::open_url(&source, buffering, cancel).expect("open live youtube url");
+            LocalDecoder::open_url(&source, buffering, cancel, Default::default())
+                .expect("open live youtube url");
 
         assert!(info.sample_rate >= 44_100);
         assert!(info.channels >= 1);

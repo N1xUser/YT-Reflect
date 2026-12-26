@@ -31,8 +31,8 @@ fn reuses_prefix_and_decodes_contiguous_ranges() {
     source.initial_bytes = prefix;
 
     let server = thread::spawn(move || {
-        let mut next = STREAM_PREFIX_BYTES;
-        while next < total {
+        let mut served = std::collections::BTreeMap::new();
+        while served.values().sum::<u64>() < total - STREAM_PREFIX_BYTES {
             let (mut socket, _) = listener.accept().unwrap();
             let range = BufReader::new(&socket)
                 .lines()
@@ -43,12 +43,16 @@ fn reuses_prefix_and_decodes_contiguous_ranges() {
             let (start, end) = range.split_once('-').unwrap();
             let start = start.parse::<u64>().unwrap();
             let end = end.parse::<u64>().unwrap();
-            assert_eq!(start, next);
             assert!(end >= start && end < total);
             let len = end - start + 1;
             write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n").unwrap();
             socket.write_all(&vec![0; len as usize]).unwrap();
-            next = end + 1;
+            assert!(served.insert(start, len).is_none(), "range fetched twice");
+        }
+        let mut next = STREAM_PREFIX_BYTES;
+        for (start, len) in served {
+            assert_eq!(start, next);
+            next += len;
         }
     });
 

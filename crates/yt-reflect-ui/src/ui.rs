@@ -152,6 +152,27 @@ pub enum UiItemKind {
     Radio,
 }
 
+/// Whether a song can be played without a connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiDownload {
+    #[default]
+    None,
+    Queued,
+    Progress(u8),
+    Done,
+}
+
+/// What can be done with a whole album or playlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionVerb {
+    Play,
+    Shuffle,
+    PlayNext,
+    Enqueue,
+    Download,
+    Save,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct UiCard {
     pub id: String,
@@ -200,6 +221,14 @@ pub struct UiContextMenu {
     pub artist_id: Option<String>,
     pub album_id: Option<String>,
     pub liked: bool,
+    pub kind: UiItemKind,
+    pub disliked: bool,
+    pub download: UiDownload,
+    /// The song belongs to the open playlist, which the account can edit.
+    pub in_playlist: bool,
+    pub queue_index: Option<usize>,
+    /// It was recommended, so it can be hidden.
+    pub recommended: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -245,6 +274,7 @@ pub struct UiCollectionDetail {
     pub description: Option<String>,
     pub image: Option<TextureId>,
     pub tracks: Vec<UiTrack>,
+    pub kind: UiItemKind,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -263,6 +293,7 @@ pub struct UiLyricLine {
 
 #[derive(Clone, Debug)]
 pub struct UiPlayback {
+    pub id: String,
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -276,6 +307,9 @@ pub struct UiPlayback {
     pub volume: f32,
     pub muted: bool,
     pub liked: bool,
+    pub disliked: bool,
+    /// How much of the song has arrived, from zero to one.
+    pub buffered: f32,
     pub repeat_mode: u8,
     pub codec_badge: String,
     pub mode: NowPlayingMode,
@@ -285,6 +319,7 @@ pub struct UiPlayback {
 impl Default for UiPlayback {
     fn default() -> Self {
         Self {
+            id: String::new(),
             title: String::new(),
             artist: String::new(),
             album: String::new(),
@@ -298,6 +333,8 @@ impl Default for UiPlayback {
             volume: 0.8,
             muted: false,
             liked: false,
+            disliked: false,
+            buffered: 0.0,
             repeat_mode: 0,
             codec_badge: String::new(),
             mode: NowPlayingMode::Song,
@@ -423,6 +460,17 @@ pub struct UiViewState<'a> {
     pub preview_seek: Option<f32>,
     pub status: Option<String>,
     pub loading: bool,
+    pub downloads: Option<&'a std::collections::HashMap<String, UiDownload>>,
+    pub next_track: Option<UiTrack>,
+    /// The frequency bands of the music, from bass to treble.
+    pub levels: &'a [f32],
+    pub layout_menu_open: bool,
+    pub sleep_label: Option<String>,
+    pub autoplay: bool,
+    pub hide_recommended_albums: bool,
+    pub hidden_count: usize,
+    /// Zero follows the monitor.
+    pub max_fps: u32,
 }
 
 impl Default for UiViewState<'_> {
@@ -500,8 +548,26 @@ impl Default for UiViewState<'_> {
             preview_seek: None,
             status: None,
             loading: false,
+            downloads: None,
+            next_track: None,
+            levels: &[],
+            layout_menu_open: false,
+            sleep_label: None,
+            autoplay: true,
+            hide_recommended_albums: false,
+            hidden_count: 0,
+            max_fps: 0,
         }
     }
+}
+
+pub const MIN_FPS: u32 = 30;
+pub const MAX_FPS: u32 = 300;
+
+/// The limit a position on the frame rate slider stands for, in steps of five.
+pub fn fps_from_fraction(fraction: f32) -> u32 {
+    let fps = MIN_FPS as f32 + fraction.clamp(0.0, 1.0) * (MAX_FPS - MIN_FPS) as f32;
+    ((fps / 5.0).round() as u32 * 5).clamp(MIN_FPS, MAX_FPS)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -641,6 +707,36 @@ pub enum UiAction {
     SetLyricsFont(LyricsFont),
     SetLyricsSize(f32),
     ToggleLyricsGlow,
+    ToggleDislike,
+    ContextToggleDislike(String),
+    ContextRemoveFromPlaylist(String),
+    ContextRemoveFromQueue(usize),
+    ContextDownload(String),
+    ContextRemoveDownload(String),
+    ContextHide {
+        id: String,
+        title: String,
+    },
+    OpenCardMenu {
+        kind: UiItemKind,
+        id: String,
+        x: f32,
+        y: f32,
+    },
+    Collection {
+        kind: UiItemKind,
+        id: String,
+        verb: CollectionVerb,
+    },
+    ToggleLayoutMenu,
+    ToggleAutoplay,
+    ToggleRecommendedAlbums,
+    RestoreHidden,
+    ClearQueue,
+    OpenDownloadsFolder,
+    SetMaxFps(u32),
+    /// The slider version of `SetMaxFps`.
+    MaxFpsSlider(f32),
 }
 
 #[derive(Clone, Debug)]
@@ -679,6 +775,8 @@ pub fn toggle_action_key(action: &UiAction) -> Option<u64> {
         UiAction::ToggleDiscordRpc => 305,
         UiAction::ToggleDiscordMuteOnStream => 306,
         UiAction::ToggleKeyboardShortcuts => 307,
+        UiAction::ToggleAutoplay => 308,
+        UiAction::ToggleRecommendedAlbums => 309,
         _ => return None,
     })
 }
@@ -686,9 +784,9 @@ pub fn toggle_action_key(action: &UiAction) -> Option<u64> {
 pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
     let hit = hits.iter().rev().find(|hit| hit.bounds.contains(x, y))?;
     match &hit.action {
-        UiAction::PlayTrack { .. }
-        | UiAction::PlayQueueTrack(_)
-        | UiAction::SetAudioQuality(_) => Some((hit.bounds, 14.0)),
+        UiAction::PlayTrack { .. } | UiAction::PlayQueueTrack(_) | UiAction::SetAudioQuality(_) => {
+            Some((hit.bounds, 14.0))
+        }
         UiAction::OpenCard { .. } | UiAction::PlayCard { .. } => {
             if hit.bounds.w <= 44.0 && hit.bounds.h <= 44.0 {
                 Some((hit.bounds, hit.bounds.h * 0.5))
@@ -729,6 +827,10 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
         | UiAction::ResetEqFlat
         | UiAction::ToggleCrossfade
         | UiAction::SelectDolbyAtmosMode(_)
+        | UiAction::SetMaxFps(_)
+        | UiAction::ClearQueue
+        | UiAction::OpenDownloadsFolder
+        | UiAction::RestoreHidden
         | UiAction::OpenSettingsTab(_) => {
             Some((hit.bounds, (hit.bounds.h * 0.5).clamp(12.0, 22.0)))
         }
@@ -752,6 +854,7 @@ pub fn hit_at(hits: &[Hit], x: f32, y: f32) -> Option<UiAction> {
     let fraction = ((x - hit.bounds.x) / hit.bounds.w.max(1.0)).clamp(0.0, 1.0);
     Some(match &hit.action {
         UiAction::Seek(_) => UiAction::Seek(fraction),
+        UiAction::MaxFpsSlider(_) => UiAction::MaxFpsSlider(fraction),
         UiAction::Volume(_) => UiAction::Volume(volume_fraction(hit.bounds, x)),
         UiAction::SetGlassParam { param, .. } => UiAction::SetGlassParam {
             param: *param,
@@ -778,6 +881,7 @@ pub fn same_target(a: &UiAction, b: &UiAction) -> bool {
             (a, b),
             (UiAction::Seek(_), UiAction::Seek(_))
                 | (UiAction::Volume(_), UiAction::Volume(_))
+                | (UiAction::MaxFpsSlider(_), UiAction::MaxFpsSlider(_))
                 | (UiAction::SetLyricsSize(_), UiAction::SetLyricsSize(_))
         )
         || matches!(
@@ -808,6 +912,37 @@ pub fn same_target(a: &UiAction, b: &UiAction) -> bool {
                 UiAction::OpenContextMenu { track_id: tb, .. }
             ) if ta == tb
         )
+        || matches!(
+            (a, b),
+            (
+                UiAction::OpenCardMenu { id: ia, .. },
+                UiAction::OpenCardMenu { id: ib, .. }
+            ) if ia == ib
+        )
+}
+
+/// The menu that suits a card: one for songs, another one for albums, playlists and artists.
+pub fn card_menu_action(kind: UiItemKind, id: &str, x: f32, y: f32) -> UiAction {
+    let id = id.to_owned();
+    match kind {
+        UiItemKind::Song | UiItemKind::Radio => UiAction::OpenContextMenu { track_id: id, x, y },
+        _ => UiAction::OpenCardMenu { kind, id, x, y },
+    }
+}
+
+fn is_current(state: &UiViewState, track: &UiTrack) -> bool {
+    if state.playback.id.is_empty() {
+        !track.title.is_empty() && state.playback.title == track.title
+    } else {
+        state.playback.id == track.id
+    }
+}
+
+fn download_of(state: &UiViewState, id: &str) -> UiDownload {
+    state
+        .downloads
+        .and_then(|downloads| downloads.get(id).copied())
+        .unwrap_or_default()
 }
 
 fn adaptive_columns(
@@ -929,6 +1064,9 @@ pub fn compose_ui(
         if let Some(menu) = &state.context_menu {
             compose_context_menu(scene, hits, width, height, menu, state, &pal);
         }
+        if let Some(track_id) = &state.playlist_picker_track_id {
+            compose_playlist_picker(scene, hits, width, height, track_id, state, &pal);
+        }
         compose_startup_splash(scene, hits, width, height, state, &pal);
         return metrics;
     }
@@ -994,10 +1132,7 @@ pub fn compose_ui(
             compose_library(scene, hits, main_rect, height, state, &pal)
         }
         Route::Tab(NavTab::Search) => compose_search(scene, hits, main_rect, height, state, &pal),
-        Route::Artist => {
-            compose_artist(scene, hits, main_rect, height, state, &pal);
-            main_rect.y + 1800.0 - state.scroll_y
-        }
+        Route::Artist => compose_artist(scene, hits, main_rect, height, state, &pal),
         Route::Album | Route::Playlist if state.collection.is_some() => {
             let first_hit = hits.len();
             let bottom = scene.with_opacity(smooth_opacity(state.collection_opacity), |scene| {
@@ -1151,7 +1286,12 @@ fn compose_startup_splash(
         scene.with_opacity(logo_opacity, |scene| {
             scene.logo(Rect::new(logo_x, logo_y, logo_size, logo_size));
             scene.text_styled(
-                Rect::new((width - 280.0) * 0.5, logo_y + logo_size + 18.0, 280.0, 28.0),
+                Rect::new(
+                    (width - 280.0) * 0.5,
+                    logo_y + logo_size + 18.0,
+                    280.0,
+                    28.0,
+                ),
                 20.0,
                 TextWeight::Bold,
                 TextAlign::Center,
@@ -2121,11 +2261,8 @@ fn compose_top_picks_row(
             kind: card.kind,
             id: card.id.clone(),
         };
-        let more_action = UiAction::OpenContextMenu {
-            track_id: card.id.clone(),
-            x: more_r.x,
-            y: more_r.y + 30.0,
-        };
+        let more_action = card_menu_action(card.kind, &card.id, more_r.x, more_r.y + 30.0);
+        let play_r = Rect::new(cx + card_w - 46.0, y0 + card_w - 50.0, 36.0, 36.0);
         let more_hover = is_hovered(&state.hover, &more_action);
         let hovered = is_hovered(&state.hover, &open_action)
             || is_hovered(&state.hover, &play_action)
@@ -2167,10 +2304,24 @@ fn compose_top_picks_row(
                 },
             );
             scene.icon(more_r.inset(6.0), Icon::More, pal.white);
+            scene.solid(
+                play_r,
+                18.0,
+                if is_hovered(&state.hover, &play_action) {
+                    pal.accent
+                } else {
+                    color(0x0B0E16, 0.82)
+                },
+            );
+            scene.icon(play_r.inset(10.0), Icon::Play, pal.white);
         }
         scene.set_layer(layer);
         hits.push(Hit {
             bounds: rect,
+            action: open_action,
+        });
+        hits.push(Hit {
+            bounds: play_r,
             action: play_action,
         });
         hits.push(Hit {
@@ -2218,7 +2369,7 @@ fn compose_speed_dial_grid(
             x: more_r.x,
             y: more_r.y + 28.0,
         };
-        let active = state.playback.title == track.title && !track.title.is_empty();
+        let active = is_current(state, track);
         let more_hover = is_hovered(&state.hover, &more_action);
         let hovered = is_hovered(&state.hover, &play_action) || more_hover;
         let visible_below_header = ry >= 58.0 && ry + row_h <= viewport_h - 80.0;
@@ -2587,10 +2738,7 @@ fn hover_glass_intersects(state: &UiViewState, bounds: Rect) -> bool {
     }
     let hx = state.anim.hover_x.value;
     let hy = state.anim.hover_y.value;
-    hx < bounds.x + bounds.w
-        && hx + hw > bounds.x
-        && hy < bounds.y + bounds.h
-        && hy + hh > bounds.y
+    hx < bounds.x + bounds.w && hx + hw > bounds.x && hy < bounds.y + bounds.h && hy + hh > bounds.y
 }
 
 fn begin_card_hover(
@@ -2658,12 +2806,12 @@ fn compose_track_grid(
                 hits,
                 Rect::new(rx, ry, col_w, rh),
                 track,
-                state.playback.title == track.title && !track.title.is_empty(),
+                is_current(state, track),
                 UiAction::PlayTrack {
                     id: track.id.clone(),
                     index: idx,
                 },
-                &state.hover,
+                state,
                 pal,
             );
         }
@@ -2790,9 +2938,7 @@ fn compose_library(
                         "No recently played tracks yet.",
                     );
                 }
-                y = compose_track_grid(
-                    scene, hits, x0, y, inner_w, viewport_h, list, state, pal,
-                );
+                y = compose_track_grid(scene, hits, x0, y, inner_w, viewport_h, list, state, pal);
                 return y + 24.0;
             }
             LibraryFilter::LikedSongs => {
@@ -2820,6 +2966,17 @@ fn compose_library(
                 return y + 24.0;
             }
             LibraryFilter::Downloaded => {
+                pill_button_base(
+                    scene,
+                    hits,
+                    Rect::new(x0, y, 176.0, 32.0),
+                    "Open download folder",
+                    UiAction::OpenDownloadsFolder,
+                    false,
+                    &state.hover,
+                    pal,
+                );
+                y += 46.0;
                 if state.library_tracks.is_empty() {
                     scene.text_styled(
                         Rect::new(x0, y + 10.0, inner_w, 22.0),
@@ -2827,7 +2984,7 @@ fn compose_library(
                         TextWeight::Regular,
                         TextAlign::Left,
                         pal.text_secondary,
-                        "Open local audio files or a folder to populate Downloaded.",
+                        "Download songs, albums or playlists from their menu to listen offline.",
                     );
                 }
                 y = compose_track_grid(
@@ -3329,12 +3486,12 @@ fn compose_search(
                         hits,
                         Rect::new(x0, y, inner_w, rh),
                         track,
-                        state.playback.title == track.title && !track.title.is_empty(),
+                        is_current(state, track),
                         UiAction::PlayTrack {
                             id: track.id.clone(),
                             index: track_index,
                         },
-                        &state.hover,
+                        state,
                         pal,
                     );
                 }
@@ -3452,9 +3609,6 @@ fn compose_browse(
     }
 
     for shelf in &page.shelves {
-        if y > viewport_h + 60.0 {
-            break;
-        }
         if !shelf.title.is_empty() {
             scene.text_styled(
                 Rect::new(x0, y, inner_w, 26.0),
@@ -3488,12 +3642,12 @@ fn compose_browse(
                 hits,
                 Rect::new(x0, y, inner_w, rh),
                 track,
-                state.playback.title == track.title && !track.title.is_empty(),
+                is_current(state, track),
                 UiAction::PlayTrack {
                     id: track.id.clone(),
                     index: idx,
                 },
-                &state.hover,
+                state,
                 pal,
             );
         }
@@ -3530,7 +3684,7 @@ fn compose_artist(
     viewport_h: f32,
     state: &UiViewState,
     pal: &Palette,
-) {
+) -> f32 {
     let Some(artist) = state.artist else {
         scene.text_styled(
             Rect::new(area.x + 20.0, area.y + 30.0, area.w - 40.0, 24.0),
@@ -3540,7 +3694,7 @@ fn compose_artist(
             pal.text_secondary,
             "Loading artist...",
         );
-        return;
+        return area.y + 60.0;
     };
 
     let pad = 16.0;
@@ -3640,12 +3794,12 @@ fn compose_artist(
                     hits,
                     Rect::new(x0, y, inner_w, rh),
                     track,
-                    state.playback.title == track.title && !track.title.is_empty(),
+                    is_current(state, track),
                     UiAction::PlayTrack {
                         id: track.id.clone(),
                         index: idx,
                     },
-                    &state.hover,
+                    state,
                     pal,
                 );
             }
@@ -3655,9 +3809,6 @@ fn compose_artist(
     }
 
     for shelf in &artist.sections {
-        if y > viewport_h + 40.0 {
-            break;
-        }
         scene.text_styled(
             Rect::new(x0, y, inner_w, 26.0),
             20.0,
@@ -3716,6 +3867,7 @@ fn compose_artist(
         );
         scene.set_layer(Layer::Base);
     }
+    y
 }
 
 fn compose_content_placeholder(scene: &mut Scene, area: Rect, pal: &Palette) {
@@ -3786,16 +3938,44 @@ fn compose_collection(
         pal.text_secondary,
         &col.subtitle,
     );
+    let downloaded = col
+        .tracks
+        .iter()
+        .filter(|track| download_of(state, &track.id) == UiDownload::Done)
+        .count();
+    let pending = col
+        .tracks
+        .iter()
+        .filter(|track| {
+            matches!(
+                download_of(state, &track.id),
+                UiDownload::Queued | UiDownload::Progress(_)
+            )
+        })
+        .count();
+    let mut facts = Vec::new();
     if let Some(year) = &col.year {
-        scene.text_styled(
-            Rect::new(mx, y + 74.0, mw, 18.0),
-            13.0,
-            TextWeight::Bold,
-            TextAlign::Left,
-            pal.text_dim,
-            year,
-        );
+        facts.push(year.clone());
     }
+    if col.kind == UiItemKind::Album {
+        facts.push(match col.tracks.len() {
+            1 => String::from("1 song"),
+            count => format!("{count} songs"),
+        });
+    }
+    if pending > 0 {
+        facts.push(format!("Downloading, {pending} left"));
+    } else if downloaded > 0 && downloaded == col.tracks.len() {
+        facts.push(String::from("Downloaded"));
+    }
+    scene.text_styled(
+        Rect::new(mx, y + 74.0, mw, 18.0),
+        13.0,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_dim,
+        facts.join("  -  "),
+    );
     let play_btn = Rect::new(mx, y + 108.0, 122.0, 40.0);
     scene.solid(play_btn, 20.0, pal.white);
     scene.icon(
@@ -3815,6 +3995,74 @@ fn compose_collection(
         bounds: play_btn,
         action: UiAction::PlayCollection,
     });
+    let whole = |verb| UiAction::Collection {
+        kind: col.kind,
+        id: col.id.clone(),
+        verb,
+    };
+    let shuffle_btn = Rect::new(play_btn.x + play_btn.w + 10.0, play_btn.y, 122.0, 40.0);
+    let shuffle_action = whole(CollectionVerb::Shuffle);
+    scene.solid(
+        shuffle_btn,
+        20.0,
+        if is_hovered(&state.hover, &shuffle_action) {
+            color(0xFFFFFF, 0.24)
+        } else {
+            color(0xFFFFFF, 0.13)
+        },
+    );
+    scene.icon(
+        Rect::new(shuffle_btn.x + 18.0, shuffle_btn.y + 11.0, 18.0, 18.0),
+        Icon::Shuffle,
+        pal.white,
+    );
+    scene.text_styled(
+        Rect::new(shuffle_btn.x + 44.0, shuffle_btn.y + 11.0, 72.0, 18.0),
+        14.0,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.white,
+        "Shuffle",
+    );
+    hits.push(Hit {
+        bounds: shuffle_btn,
+        action: shuffle_action,
+    });
+    let mut bx = shuffle_btn.x + shuffle_btn.w + 10.0;
+    let complete = downloaded > 0 && downloaded == col.tracks.len();
+    for (icon, action, ink) in [
+        (
+            Icon::Download,
+            whole(CollectionVerb::Download),
+            if complete {
+                pal.switch_green
+            } else {
+                pal.white
+            },
+        ),
+        (
+            Icon::More,
+            card_menu_action(col.kind, &col.id, bx + 50.0, play_btn.y + 46.0),
+            pal.white,
+        ),
+    ] {
+        let button = Rect::new(bx, play_btn.y, 40.0, 40.0);
+        scene.solid(
+            button,
+            20.0,
+            if is_hovered(&state.hover, &action) {
+                color(0xFFFFFF, 0.24)
+            } else {
+                color(0xFFFFFF, 0.13)
+            },
+        );
+        scene.icon(button.inset(11.0), icon, ink);
+        hits.push(Hit {
+            bounds: button,
+            action,
+        });
+        bx += 50.0;
+    }
 
     y += art_s + 28.0;
     y = compose_track_grid(
@@ -3924,6 +4172,7 @@ fn compose_settings(
         }
         SettingsTab::Graphics => {
             use crate::GlassAntialiasing::{Off, X4, X8, X16};
+            y = compose_fps_settings(scene, hits, x0, y, inner_w, state, pal);
             scene.text_styled(
                 Rect::new(x0, y, inner_w, 22.0),
                 15.0,
@@ -4008,8 +4257,14 @@ fn compose_settings(
                 ("Open debug terminal", UiAction::OpenDebugTerminal)
             };
             pill_button_base(
-                scene, hits, Rect::new(x0, y, 190.0, 36.0),
-                label, action, true, &state.hover, pal,
+                scene,
+                hits,
+                Rect::new(x0, y, 190.0, 36.0),
+                label,
+                action,
+                true,
+                &state.hover,
+                pal,
             );
             y + 70.0
         }
@@ -4017,8 +4272,7 @@ fn compose_settings(
             compose_settings_background(scene, hits, x0, y, inner_w, state, pal)
         }
         SettingsTab::PlayerLyrics => {
-            compose_settings_player_lyrics(scene, hits, x0, y, inner_w, state, pal);
-            y + 840.0
+            compose_settings_player_lyrics(scene, hits, x0, y, inner_w, state, pal) + 30.0
         }
         SettingsTab::Equalizer => {
             compose_settings_equalizer(scene, hits, x0, y, inner_w, viewport_h, state, pal)
@@ -4027,6 +4281,84 @@ fn compose_settings(
             compose_settings_discord(scene, hits, x0, y, inner_w, viewport_h, state, pal)
         }
     }
+}
+
+/// Limits how often the window is drawn, to save power or to use a fast monitor.
+fn compose_fps_settings(
+    scene: &mut Scene,
+    hits: &mut Vec<Hit>,
+    x0: f32,
+    mut y: f32,
+    inner_w: f32,
+    state: &UiViewState,
+    pal: &Palette,
+) -> f32 {
+    let card = Rect::new(x0, y, inner_w.min(580.0), 66.0);
+    scene.solid(card, 14.0, pal.surface);
+    scene.text_styled(
+        Rect::new(card.x + 14.0, card.y + 11.0, card.w - 150.0, 18.0),
+        14.0,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_primary,
+        "Maximum frame rate",
+    );
+    scene.text_styled(
+        Rect::new(card.x + card.w - 134.0, card.y + 11.0, 120.0, 18.0),
+        13.0,
+        TextWeight::Bold,
+        TextAlign::Right,
+        pal.accent,
+        if state.max_fps == 0 {
+            String::from("Monitor")
+        } else {
+            format!("{} FPS", state.max_fps)
+        },
+    );
+    let shown = if state.max_fps == 0 {
+        60
+    } else {
+        state.max_fps
+    };
+    compose_slider(
+        scene,
+        hits,
+        Rect::new(card.x + 14.0, card.y + 36.0, card.w - 28.0, 20.0),
+        shown.saturating_sub(MIN_FPS) as f32 / (MAX_FPS - MIN_FPS) as f32,
+        UiAction::MaxFpsSlider(0.0),
+        true,
+        if state.max_fps == 0 {
+            pal.text_dim
+        } else {
+            pal.white
+        },
+    );
+    y += 78.0;
+    let mut x = x0;
+    for fps in [0, 30, 60, 90, 120, 144, 165, 240, 300] {
+        let label = if fps == 0 {
+            String::from("Monitor")
+        } else {
+            fps.to_string()
+        };
+        let w = if fps == 0 { 88.0 } else { 58.0 };
+        if x + w > x0 + inner_w {
+            x = x0;
+            y += 42.0;
+        }
+        pill_button_base(
+            scene,
+            hits,
+            Rect::new(x, y, w, 34.0),
+            &label,
+            UiAction::SetMaxFps(fps),
+            state.max_fps == fps,
+            &state.hover,
+            pal,
+        );
+        x += w + 8.0;
+    }
+    y + 56.0
 }
 
 fn compose_settings_account(
@@ -4667,17 +4999,25 @@ fn compose_settings_background(
         );
         y += 30.0;
         x = x0;
-        for quality in [crate::BackgroundVideoQuality::Original,
-            crate::BackgroundVideoQuality::Balanced, crate::BackgroundVideoQuality::Performance] {
+        for quality in [
+            crate::BackgroundVideoQuality::Original,
+            crate::BackgroundVideoQuality::Balanced,
+            crate::BackgroundVideoQuality::Performance,
+        ] {
             let w = 166.0;
             if x > x0 && x + w > x0 + inner_w {
                 x = x0;
                 y += 44.0;
             }
             pill_button_base(
-                scene, hits, Rect::new(x, y, w, 36.0), quality.label(),
-                UiAction::SetBackgroundVideoQuality(quality), cfg.video_quality == quality,
-                &state.hover, pal,
+                scene,
+                hits,
+                Rect::new(x, y, w, 36.0),
+                quality.label(),
+                UiAction::SetBackgroundVideoQuality(quality),
+                cfg.video_quality == quality,
+                &state.hover,
+                pal,
             );
             x += w + 10.0;
         }
@@ -4734,7 +5074,58 @@ fn compose_settings_player_lyrics(
     inner_w: f32,
     state: &UiViewState,
     pal: &Palette,
-) {
+) -> f32 {
+    scene.text_styled(
+        Rect::new(x0, y, inner_w, 20.0),
+        14.0,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_secondary,
+        "Playback",
+    );
+    y += 28.0;
+    let row_w = inner_w.min(580.0);
+    for (label, enabled, action) in [
+        (
+            "Autoplay similar songs when the queue ends",
+            state.autoplay,
+            UiAction::ToggleAutoplay,
+        ),
+        (
+            "Hide albums from recommendations",
+            state.hide_recommended_albums,
+            UiAction::ToggleRecommendedAlbums,
+        ),
+    ] {
+        let row = Rect::new(x0, y, row_w, 44.0);
+        compose_toggle_row(scene, hits, row, label, enabled, action, state, pal);
+        y += 50.0;
+    }
+    if state.hidden_count > 0 {
+        let row = Rect::new(x0, y, row_w, 44.0);
+        scene.solid(row, 14.0, pal.surface);
+        scene.text_styled(
+            Rect::new(row.x + 14.0, row.y + 13.0, row.w - 140.0, 18.0),
+            13.5,
+            TextWeight::Bold,
+            TextAlign::Left,
+            pal.text_primary,
+            format!("Hidden recommendations: {}", state.hidden_count),
+        );
+        pill_button_base(
+            scene,
+            hits,
+            Rect::new(row.x + row.w - 108.0, row.y + 6.0, 96.0, 32.0),
+            "Show again",
+            UiAction::RestoreHidden,
+            false,
+            &state.hover,
+            pal,
+        );
+        y += 50.0;
+    }
+    y += 12.0;
+
     scene.text_styled(
         Rect::new(x0, y, inner_w, 20.0),
         14.0,
@@ -4744,27 +5135,19 @@ fn compose_settings_player_lyrics(
         "Now Playing Layout",
     );
     y += 28.0;
-    let mut lx = x0;
-    for layout in PlayerLayout::ALL {
-        let label = layout.label();
-        let lw = (label.len() as f32 * 8.4 + 28.0).max(96.0);
-        if lx + lw > x0 + inner_w && lx > x0 {
-            lx = x0;
-            y += 42.0;
-        }
-        pill_button_base(
-            scene,
-            hits,
-            Rect::new(lx, y, lw, 34.0),
-            label,
-            UiAction::SetPlayerLayout(layout),
-            state.player_config.layout == layout,
-            &state.hover,
-            pal,
+    let gap = 10.0;
+    let cols = adaptive_columns(inner_w, 212.0, gap, 1, 5);
+    let card_w = (inner_w - gap * (cols as f32 - 1.0)) / cols as f32;
+    for (index, layout) in PlayerLayout::ALL.into_iter().enumerate() {
+        let card = Rect::new(
+            x0 + (index % cols) as f32 * (card_w + gap),
+            y + (index / cols) as f32 * 66.0,
+            card_w,
+            56.0,
         );
-        lx += lw + 8.0;
+        compose_layout_choice(scene, hits, card, layout, state, pal);
     }
-    y += 48.0;
+    y += PlayerLayout::ALL.len().div_ceil(cols) as f32 * 66.0 + 12.0;
 
     scene.text_styled(
         Rect::new(x0, y, inner_w, 20.0),
@@ -4945,6 +5328,47 @@ fn compose_settings_player_lyrics(
         state,
         pal,
     );
+    y + 50.0
+}
+
+fn compose_layout_choice(
+    scene: &mut Scene,
+    hits: &mut Vec<Hit>,
+    rect: Rect,
+    layout: PlayerLayout,
+    state: &UiViewState,
+    pal: &Palette,
+) {
+    let action = UiAction::SetPlayerLayout(layout);
+    let active = state.player_config.layout == layout;
+    if active {
+        scene.solid(rect, 14.0, color(0xFF2848, 0.30));
+        scene.border(rect, 14.0, 1.0, color(0xFF3355, 0.65));
+    } else if is_hovered(&state.hover, &action) {
+        scene.solid(rect, 14.0, color(0xFFFFFF, 0.13));
+    } else {
+        scene.solid(rect, 14.0, color(0xFFFFFF, 0.06));
+    }
+    scene.text_styled(
+        Rect::new(rect.x + 14.0, rect.y + 10.0, rect.w - 28.0, 18.0),
+        13.5,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_primary,
+        layout.label(),
+    );
+    scene.text_styled(
+        Rect::new(rect.x + 14.0, rect.y + 30.0, rect.w - 28.0, 16.0),
+        11.5,
+        TextWeight::Regular,
+        TextAlign::Left,
+        pal.text_secondary,
+        layout.detail(),
+    );
+    hits.push(Hit {
+        bounds: rect,
+        action,
+    });
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -5181,11 +5605,7 @@ fn compose_settings_equalizer(
                     frac,
                     UiAction::SetEqBand { band, gain },
                     eq_active,
-                    if eq_active {
-                        pal.accent
-                    } else {
-                        pal.text_dim
-                    },
+                    if eq_active { pal.accent } else { pal.text_dim },
                 );
             });
         }
@@ -5473,7 +5893,11 @@ fn compose_toggle_row(
     };
     scene.solid(rect, 14.0, row_bg);
     let t = toggle_action_key(&action)
-        .and_then(|key| state.toggle_positions.and_then(|map| map.get(&key).copied()))
+        .and_then(|key| {
+            state
+                .toggle_positions
+                .and_then(|map| map.get(&key).copied())
+        })
         .unwrap_or(if enabled { 1.0 } else { 0.0 })
         .clamp(0.0, 1.0);
     let off_col = color(0x2B303E, 1.0);
@@ -5614,15 +6038,21 @@ fn compose_floating_player_dock(
         action: UiAction::OpenNowPlaying,
     });
 
-    let right_cluster_w = if rect.w >= 720.0 { 268.0 } else { 196.0 };
+    // The artwork opens the player too, so a narrow dock can do without the button for it.
+    let roomy = rect.w >= 720.0;
+    let right_cluster_w = if roomy { 300.0 } else { 228.0 };
     let mid_x = art_r.x + art_r.w + 12.0;
     let mid_w = (rect.x + rect.w - right_cluster_w - mid_x - 10.0).max(80.0);
     let time_width = if state.playback.duration_ns >= 3_600_000_000_000 {
         102.0_f32
     } else {
         72.0
-    }
-    .min(mid_w - 24.0);
+    };
+    let time_width = if mid_w >= time_width + 110.0 {
+        time_width
+    } else {
+        0.0
+    };
     let title = if state.playback.title.is_empty() {
         "Not Playing"
     } else {
@@ -5651,17 +6081,19 @@ fn compose_floating_player_dock(
     );
     let time_str = format!(
         "{}/{}",
-        format_time(state.playback.position_ns),
+        format_time(shown_position(state)),
         format_duration(&state.playback)
     );
-    scene.text_styled(
-        Rect::new(mid_x + mid_w - time_width, rect.y + 22.0, time_width, 14.0),
-        11.0,
-        TextWeight::Bold,
-        TextAlign::Right,
-        pal.text_secondary,
-        time_str,
-    );
+    if time_width > 0.0 {
+        scene.text_styled(
+            Rect::new(mid_x + mid_w - time_width, rect.y + 22.0, time_width, 14.0),
+            11.0,
+            TextWeight::Bold,
+            TextAlign::Right,
+            pal.text_secondary,
+            time_str,
+        );
+    }
     hits.push(Hit {
         bounds: Rect::new(mid_x, rect.y + 6.0, mid_w, 34.0),
         action: UiAction::OpenNowPlaying,
@@ -5676,6 +6108,7 @@ fn compose_floating_player_dock(
         }
     });
     let seek_r = Rect::new(mid_x, rect.y + 44.0, mid_w, 14.0);
+    compose_buffered(scene, seek_r, state);
     if state.player_config.wavy_seek_bar && duration > 0 {
         compose_wavy_slider(
             scene,
@@ -5710,6 +6143,11 @@ fn compose_floating_player_dock(
             state.playback.liked,
         ),
         (
+            Icon::Dislike,
+            UiAction::ToggleDislike,
+            state.playback.disliked,
+        ),
+        (
             Icon::Lyrics,
             UiAction::SetDrawer(if state.drawer == DrawerTab::Lyrics {
                 DrawerTab::None
@@ -5729,6 +6167,9 @@ fn compose_floating_player_dock(
         ),
         (Icon::Expand, UiAction::OpenNowPlaying, false),
     ] {
+        if icon == Icon::Expand && !roomy {
+            continue;
+        }
         let btn = Rect::new(rx, cy, 30.0, 30.0);
         if is_hovered(&state.hover, &action) {
             scene.solid(btn, 15.0, color(0xFFFFFF, 0.12));
@@ -5775,6 +6216,144 @@ fn compose_floating_player_dock(
     );
 }
 
+fn context_menu_items(
+    menu: &UiContextMenu,
+    signed_in: bool,
+) -> Vec<(Icon, &'static str, UiAction)> {
+    let id = || menu.track_id.clone();
+    let mut items = Vec::new();
+    match menu.kind {
+        UiItemKind::Album | UiItemKind::Playlist => {
+            let whole = |verb| UiAction::Collection {
+                kind: menu.kind,
+                id: id(),
+                verb,
+            };
+            items.push((Icon::Play, "Play", whole(CollectionVerb::Play)));
+            items.push((
+                Icon::Shuffle,
+                "Shuffle play",
+                whole(CollectionVerb::Shuffle),
+            ));
+            items.push((Icon::Queue, "Play next", whole(CollectionVerb::PlayNext)));
+            items.push((Icon::Plus, "Add to queue", whole(CollectionVerb::Enqueue)));
+            items.push((Icon::Download, "Download", whole(CollectionVerb::Download)));
+            if menu.kind == UiItemKind::Playlist && signed_in {
+                items.push((Icon::Heart, "Save to library", whole(CollectionVerb::Save)));
+            }
+        }
+        UiItemKind::Artist => {
+            let kind = menu.kind;
+            items.push((
+                Icon::Mic,
+                "Go to artist",
+                UiAction::OpenCard { kind, id: id() },
+            ));
+        }
+        UiItemKind::Song | UiItemKind::Radio => {
+            let local = menu.track_id.starts_with("local:");
+            items.push((Icon::Queue, "Play next", UiAction::ContextPlayNext(id())));
+            items.push((
+                Icon::Plus,
+                "Add to queue",
+                UiAction::ContextAddToQueue(id()),
+            ));
+            if !local {
+                items.push((
+                    Icon::Radio,
+                    "Start radio",
+                    UiAction::ContextStartRadio(id()),
+                ));
+            }
+            items.push(if menu.liked {
+                (
+                    Icon::HeartFilled,
+                    "Remove from Liked Songs",
+                    UiAction::ContextToggleLike(id()),
+                )
+            } else {
+                (
+                    Icon::Heart,
+                    "Add to Liked Songs",
+                    UiAction::ContextToggleLike(id()),
+                )
+            });
+            if !local {
+                items.push((
+                    Icon::Dislike,
+                    if menu.disliked {
+                        "Remove dislike"
+                    } else {
+                        "Dislike"
+                    },
+                    UiAction::ContextToggleDislike(id()),
+                ));
+                items.push((
+                    Icon::Folder,
+                    "Add to playlist",
+                    UiAction::OpenPlaylistPicker(id()),
+                ));
+            }
+            if menu.in_playlist {
+                items.push((
+                    Icon::Trash,
+                    "Remove from this playlist",
+                    UiAction::ContextRemoveFromPlaylist(id()),
+                ));
+            }
+            if let Some(index) = menu.queue_index {
+                items.push((
+                    Icon::Close,
+                    "Remove from queue",
+                    UiAction::ContextRemoveFromQueue(index),
+                ));
+            }
+            if !local {
+                items.push(match menu.download {
+                    UiDownload::None => {
+                        (Icon::Download, "Download", UiAction::ContextDownload(id()))
+                    }
+                    UiDownload::Done => (
+                        Icon::Trash,
+                        "Remove download",
+                        UiAction::ContextRemoveDownload(id()),
+                    ),
+                    _ => (
+                        Icon::Close,
+                        "Cancel download",
+                        UiAction::ContextRemoveDownload(id()),
+                    ),
+                });
+            }
+            if let Some(artist) = &menu.artist_id {
+                items.push((
+                    Icon::Mic,
+                    "Go to artist",
+                    UiAction::ContextGoToArtist(artist.clone()),
+                ));
+            }
+            if let Some(album) = &menu.album_id {
+                items.push((
+                    Icon::Library,
+                    "Go to album",
+                    UiAction::ContextGoToAlbum(album.clone()),
+                ));
+            }
+        }
+    }
+    if menu.recommended {
+        items.push((
+            Icon::Hide,
+            "Do not recommend this",
+            UiAction::ContextHide {
+                id: id(),
+                title: menu.title.clone(),
+            },
+        ));
+    }
+    items
+}
+
 fn compose_context_menu(
     scene: &mut Scene,
     hits: &mut Vec<Hit>,
@@ -5789,64 +6368,11 @@ fn compose_context_menu(
         action: UiAction::CloseContextMenu,
     });
 
-    let items: Vec<(Icon, &str, UiAction)> = vec![
-        (
-            Icon::Queue,
-            "Play next",
-            UiAction::ContextPlayNext(menu.track_id.clone()),
-        ),
-        (
-            Icon::Plus,
-            "Add to queue",
-            UiAction::ContextAddToQueue(menu.track_id.clone()),
-        ),
-        (
-            Icon::Radio,
-            "Start radio",
-            UiAction::ContextStartRadio(menu.track_id.clone()),
-        ),
-        (Icon::Info, "Track insights", UiAction::OpenNowPlaying),
-        (
-            if menu.liked {
-                Icon::HeartFilled
-            } else {
-                Icon::Heart
-            },
-            if menu.liked {
-                "Remove from Liked Songs"
-            } else {
-                "Add to Liked Songs"
-            },
-            UiAction::ContextToggleLike(menu.track_id.clone()),
-        ),
-        (
-            Icon::Folder,
-            "Add to playlist",
-            UiAction::OpenPlaylistPicker(menu.track_id.clone()),
-        ),
-        (
-            Icon::Mic,
-            "Go to artist",
-            UiAction::ContextGoToArtist(
-                menu.artist_id
-                    .clone()
-                    .unwrap_or_else(|| menu.artist.clone()),
-            ),
-        ),
-        (
-            Icon::Library,
-            "Go to album",
-            UiAction::ContextGoToAlbum(
-                menu.album_id
-                    .clone()
-                    .unwrap_or_else(|| menu.track_id.clone()),
-            ),
-        ),
-    ];
+    let items = context_menu_items(menu, state.account.signed_in);
 
     let pop = (0.84 + 0.16 * state.anim.context_pop.value).clamp(0.78, 1.06);
-    let menu_w = 248.0 * pop;
-    let row_h = 38.0;
+    let menu_w = 256.0 * pop;
+    let row_h = 36.0;
     let menu_h = (items.len() as f32 * row_h + 16.0) * pop;
     let mx = menu.x.clamp(16.0, (width - menu_w - 16.0).max(16.0));
     let my = menu.y.clamp(64.0, (height - menu_h - 16.0).max(64.0));
@@ -5863,6 +6389,8 @@ fn compose_context_menu(
         shadow: 0.48,
         is_side_panel: false,
     });
+    // The rows must stay readable over artwork and text.
+    scene.solid(rect.inset(1.0), 19.0, color(0x0D1018, 0.95));
 
     for (i, (icon, label, action)) in items.into_iter().enumerate() {
         let row_r = Rect::new(
@@ -6021,33 +6549,29 @@ fn compose_now_playing(
 ) -> (f32, Option<Rect>) {
     scene.set_layer(Layer::Base);
     let full = Rect::new(0.0, 0.0, width, height);
-    let layout = state.player_config.layout;
-    let is_hero = layout == PlayerLayout::Hero || state.player_config.full_bleed;
     if state.playback.mode == NowPlayingMode::Lyrics {
-        scene.set_layer(Layer::Base);
         scene.artwork_or_image(full, 0.0, state.playback.image);
         scene.backdrop_blur(full, 1.0, 1.45, color(0x05070B, 0.38));
         scene.set_layer(Layer::Overlay);
-        return (
-            compose_cinema_lyrics(scene, hits, width, height, state, pal),
-            None,
-        );
+        let overflow = compose_cinema_lyrics(scene, hits, width, height, state, pal);
+        compose_layout_menu(scene, hits, width, height, state, pal);
+        return (overflow, None);
     }
 
-    if is_hero {
-        scene.artwork_or_image(full, 0.0, state.playback.image);
-        scene.edge_blur(
-            Rect::new(0.0, height * 0.42, width, height * 0.58),
-            -1.0,
-            0.94,
-        );
-        scene.solid(full, 0.0, color(0x05070B, 0.34));
-    } else if state.player_config.glass_background {
-        scene.artwork_or_image(full, 0.0, state.playback.image);
-        scene.backdrop_blur(full, 1.0, 1.32, color(0x06080D, 0.48));
+    let video_enabled = state.player_config.video_enabled;
+    let effective_mode = if video_enabled || state.playback.mode != NowPlayingMode::Video {
+        state.playback.mode
     } else {
-        scene.solid(full, 0.0, pal.bg);
-    }
+        NowPlayingMode::Song
+    };
+    // The video needs the middle of the window, which only the classic layout leaves free.
+    let layout = if effective_mode == NowPlayingMode::Video {
+        PlayerLayout::Squared
+    } else if state.player_config.full_bleed {
+        PlayerLayout::Hero
+    } else {
+        state.player_config.layout
+    };
 
     let has_drawer = active_drawer != DrawerTab::None && width >= 860.0 && drawer_anim > 0.01;
     let full_drawer_w = (width * 0.40).clamp(320.0, 460.0);
@@ -6057,35 +6581,72 @@ fn compose_now_playing(
         0.0
     };
     let area_w = (width - drawer_shift).max(360.0);
-    let is_apple_v2 = layout == PlayerLayout::AppleMusicV2;
-    let is_compact = layout == PlayerLayout::Compact;
-    let col_w = if is_compact {
-        (area_w - 64.0).min(410.0)
-    } else if is_apple_v2 {
-        (area_w - 48.0).min(540.0)
-    } else {
-        (area_w - 48.0).min(480.0)
-    };
-    let video_enabled = state.player_config.video_enabled;
-    let effective_mode = if video_enabled || state.playback.mode != NowPlayingMode::Video {
-        state.playback.mode
-    } else {
-        NowPlayingMode::Song
-    };
+    let wide = area_w >= 860.0 && height >= 600.0;
+    let beside = wide
+        && matches!(
+            layout,
+            PlayerLayout::ReflectModern | PlayerLayout::ReflectGlass
+        );
+    let lyrics_beside =
+        wide && !has_drawer && layout == PlayerLayout::AppleMusic && !state.lyrics.is_empty();
+
+    let np_pop = state.anim.now_playing_pop.value;
+    let enter_y = (1.0 - np_pop) * 28.0;
+    let art_scale = (0.90 + 0.10 * np_pop) * state.anim.art_pop.value;
     let slide_x = if effective_mode == NowPlayingMode::Video {
         0.0
     } else {
         state.anim.mode_slide.value * 12.0
     };
-    let col_x = (area_w - col_w) * 0.5 + slide_x;
 
-    let np_pop = state.anim.now_playing_pop.value;
-    let enter_y = (1.0 - np_pop) * 28.0;
-    let art_scale = (0.90 + 0.10 * np_pop) * state.anim.art_pop.value;
+    // The pane that holds everything in Reflect Glass.
+    let pane_w = (area_w - 96.0).min(1080.0);
+    let pane_h = (height - 176.0).clamp(400.0, 520.0);
+    let pane = Rect::new(
+        (area_w - pane_w) * 0.5,
+        (height - pane_h) * 0.5 + 4.0 + enter_y * 0.4,
+        pane_w,
+        pane_h,
+    );
+    let (col_x, col_w) = match layout {
+        PlayerLayout::ReflectModern if beside => {
+            let w = (area_w * 0.37).clamp(330.0, 500.0);
+            (area_w - w - (area_w * 0.06).max(30.0), w)
+        }
+        PlayerLayout::ReflectGlass if beside => {
+            let w = (pane.w * 0.47).clamp(340.0, 480.0);
+            (pane.x + pane.w - w - 36.0, w)
+        }
+        PlayerLayout::AppleMusic if lyrics_beside => (
+            (area_w * 0.07).clamp(40.0, 130.0),
+            (area_w * 0.34).clamp(330.0, 440.0),
+        ),
+        _ => {
+            let w = match layout {
+                PlayerLayout::Compact => (area_w - 64.0).min(410.0),
+                PlayerLayout::AppleMusicV2 => (area_w - 48.0).min(540.0),
+                PlayerLayout::AppleMusic => (area_w - 48.0).min(440.0),
+                _ => (area_w - 48.0).min(480.0),
+            };
+            ((area_w - w) * 0.5, w)
+        }
+    };
+    let col_x = col_x + slide_x;
 
-    let bar_y = height - 56.0 + enter_y * 0.35;
+    let show_volume = state.player_config.show_volume_bar;
+    let bar_y = if beside {
+        let controls_h = if show_volume { 288.0 } else { 246.0 };
+        let extra = if layout == PlayerLayout::ReflectGlass {
+            32.0
+        } else {
+            0.0
+        };
+        (height + controls_h) * 0.5 - 40.0 + extra
+    } else {
+        height - 56.0
+    } + enter_y * 0.35;
     let vol_y = bar_y - 46.0;
-    let transport_y = if state.player_config.show_volume_bar {
+    let transport_y = if show_volume {
         vol_y - 72.0
     } else {
         bar_y - 76.0
@@ -6096,23 +6657,70 @@ fn compose_now_playing(
     let art_y = 68.0;
     let art_avail = (info_y - art_y - 18.0).max(96.0);
 
+    // Where the artwork of the layouts that have a framed one goes, before its animation.
+    let frame = match layout {
+        PlayerLayout::Hero | PlayerLayout::ReflectModern => None,
+        PlayerLayout::ReflectGlass if beside => {
+            let size = (pane.h - 64.0).min(pane.w - col_w - 108.0);
+            let left = pane.x + (pane.w - col_w - 36.0 - size) * 0.5;
+            Some(Rect::new(
+                left + slide_x,
+                pane.y + (pane.h - size) * 0.5,
+                size,
+                size,
+            ))
+        }
+        _ => {
+            let size = match layout {
+                // The bars around it take a quarter of its size on each side.
+                PlayerLayout::ReflectPulse => ((art_avail - 24.0) / 1.5).min(320.0),
+                PlayerLayout::AppleMusicV2 => art_avail.min(col_w - 16.0).min(420.0),
+                PlayerLayout::AppleMusic => art_avail.min(col_w),
+                PlayerLayout::Compact => art_avail.min(col_w - 16.0).min(280.0),
+                _ => art_avail.min(col_w - 16.0).min(360.0),
+            }
+            .max(80.0);
+            Some(Rect::new(
+                col_x + (col_w - size) * 0.5,
+                art_y + (art_avail - size) * 0.5 + enter_y * 0.5,
+                size,
+                size,
+            ))
+        }
+    };
+
+    compose_now_playing_backdrop(scene, full, area_w, beside, layout, frame, state, pal);
     scene.set_layer(Layer::Overlay);
 
-    if is_compact {
-        let card = Rect::new(
+    let card = match layout {
+        PlayerLayout::Compact => Some(Rect::new(
             col_x - 22.0,
             62.0 + enter_y * 0.3,
             col_w + 44.0,
             (height - 82.0).max(320.0),
-        );
+        )),
+        PlayerLayout::ReflectGlass if beside => Some(pane),
+        PlayerLayout::ReflectGlass => Some(Rect::new(
+            col_x - 18.0,
+            62.0 + enter_y * 0.3,
+            col_w + 36.0,
+            (height - 70.0).max(320.0),
+        )),
+        _ => None,
+    };
+    if let Some(card) = card {
+        let clear = layout == PlayerLayout::ReflectGlass;
         scene.glass_styled(Glass {
             bounds: card,
-            radius: 28.0,
-            tint: color(state.glass_config.surface_tint, 0.48),
-            lens: 20.0,
-            rim: 0.24,
-            saturation: 1.45,
-            aberration: 0.045,
+            radius: if clear { 40.0 } else { 28.0 },
+            tint: color(
+                state.glass_config.surface_tint,
+                if clear { 0.20 } else { 0.48 },
+            ),
+            lens: if clear { 34.0 } else { 20.0 },
+            rim: if clear { 0.34 } else { 0.24 },
+            saturation: if clear { 1.70 } else { 1.45 },
+            aberration: if clear { 0.08 } else { 0.045 },
             shadow: 0.42,
             is_side_panel: false,
         });
@@ -6152,68 +6760,15 @@ fn compose_now_playing(
         if wide_enough && opacity >= 0.94 {
             video_viewport = Some(vrect);
         }
-    } else if !is_hero {
-        let max_art = if is_apple_v2 {
-            420.0
-        } else if is_compact {
-            280.0
-        } else {
-            360.0
-        };
-        let base_size = art_avail.min(col_w - 16.0).min(max_art);
-        let art_size = (base_size * art_scale).clamp(80.0, base_size * 1.12);
-        let art_x = col_x + (col_w - art_size) * 0.5;
-        let art_top = art_y + (art_avail - art_size) * 0.5 + enter_y * 0.5;
-        let radius = match layout {
-            PlayerLayout::Vinyl => art_size * 0.5,
-            PlayerLayout::AppleMusicV2 => 18.0,
-            PlayerLayout::Compact => 16.0,
-            _ => 24.0,
-        };
-        if state.player_config.artwork_shadow {
-            scene.shadow(
-                Rect::new(art_x, art_top + 10.0, art_size, art_size),
-                radius,
-                26.0,
-                0.54,
-            );
-        }
-        if layout == PlayerLayout::Vinyl {
-            let rim = Rect::new(art_x - 8.0, art_top - 8.0, art_size + 16.0, art_size + 16.0);
-            scene.solid(rim, (art_size + 16.0) * 0.5, color(0x0A0C12, 0.96));
-            scene.border(rim, (art_size + 16.0) * 0.5, 2.0, color(0xFFFFFF, 0.14));
-            scene.artwork_or_image(
-                Rect::new(art_x, art_top, art_size, art_size),
-                radius,
-                state.playback.image,
-            );
-            let groove = Rect::new(
-                art_x + art_size * 0.14,
-                art_top + art_size * 0.14,
-                art_size * 0.72,
-                art_size * 0.72,
-            );
-            scene.border(groove, groove.w * 0.5, 1.0, color(0xFFFFFF, 0.10));
-            let hole_s = (art_size * 0.16).clamp(24.0, 56.0);
-            let hole = Rect::new(
-                art_x + (art_size - hole_s) * 0.5,
-                art_top + (art_size - hole_s) * 0.5,
-                hole_s,
-                hole_s,
-            );
-            scene.solid(hole, hole_s * 0.5, color(0x0A0C12, 0.94));
-            scene.border(hole, hole_s * 0.5, 2.0, color(0xFFFFFF, 0.24));
-            let dot_r = art_size * 0.34;
-            let dx = art_x + art_size * 0.5 + state.anim.vinyl_angle.cos() * dot_r - 4.0;
-            let dy = art_top + art_size * 0.5 + state.anim.vinyl_angle.sin() * dot_r - 4.0;
-            scene.solid(Rect::new(dx, dy, 8.0, 8.0), 4.0, color(0xFFFFFF, 0.34));
-        } else {
-            scene.artwork_or_image(
-                Rect::new(art_x, art_top, art_size, art_size),
-                radius,
-                state.playback.image,
-            );
-        }
+    } else if let Some(frame) = frame {
+        let size = (frame.w * art_scale).clamp(80.0, frame.w * 1.12);
+        let art = Rect::new(
+            frame.x + (frame.w - size) * 0.5,
+            frame.y + (frame.h - size) * 0.5,
+            size,
+            size,
+        );
+        compose_now_playing_art(scene, art, layout, state);
     }
 
     glass_circle_button(
@@ -6226,105 +6781,26 @@ fn compose_now_playing(
         &state.hover,
         pal,
     );
+    glass_circle_button(
+        scene,
+        hits,
+        Rect::new(area_w - 64.0, 18.0, 42.0, 42.0),
+        Icon::Layout,
+        UiAction::ToggleLayoutMenu,
+        state.layout_menu_open,
+        &state.hover,
+        pal,
+    );
+    compose_mode_switch(scene, hits, area_w, effective_mode, state, pal);
 
-    let seg_w = if video_enabled { 246.0 } else { 172.0 };
-    let seg_h = 36.0;
-    let seg_rect = Rect::new((area_w - seg_w) * 0.5, 20.0, seg_w, seg_h);
-    scene.glass_styled(Glass {
-        bounds: seg_rect,
-        radius: 18.0,
-        tint: color(state.glass_config.surface_tint, 0.44),
-        lens: 16.0,
-        rim: 0.22,
-        saturation: 1.50,
-        aberration: 0.045,
-        shadow: 0.24,
-        is_side_panel: false,
-    });
-    if video_enabled {
-        let third_w = (seg_w - 6.0) / 3.0;
-        let song_rect = Rect::new(seg_rect.x + 3.0, seg_rect.y + 3.0, third_w, seg_h - 6.0);
-        let video_rect = Rect::new(
-            seg_rect.x + 3.0 + third_w,
-            seg_rect.y + 3.0,
-            third_w,
-            seg_h - 6.0,
+    if layout == PlayerLayout::ReflectGlass && beside {
+        compose_spectrum(
+            scene,
+            Rect::new(col_x, info_y - 66.0, col_w, 48.0),
+            state.levels,
+            4.0,
+            color(0xFFFFFF, 0.78),
         );
-        let lyrics_seg_rect = Rect::new(
-            seg_rect.x + 3.0 + third_w * 2.0,
-            seg_rect.y + 3.0,
-            third_w,
-            seg_h - 6.0,
-        );
-        let active_seg = match effective_mode {
-            NowPlayingMode::Song => song_rect,
-            NowPlayingMode::Video => video_rect,
-            NowPlayingMode::Lyrics => lyrics_seg_rect,
-        };
-        scene.solid(
-            active_seg,
-            15.0,
-            color(
-                state.glass_config.pill_color,
-                state.glass_config.pill_opacity.clamp(0.14, 0.45),
-            ),
-        );
-        for (r, label, mode) in [
-            (song_rect, "Song", NowPlayingMode::Song),
-            (video_rect, "Video", NowPlayingMode::Video),
-            (lyrics_seg_rect, "Lyrics", NowPlayingMode::Lyrics),
-        ] {
-            scene.text_styled(
-                Rect::new(r.x, r.y + 7.0, r.w, 18.0),
-                13.0,
-                TextWeight::Bold,
-                TextAlign::Center,
-                pal.text_primary,
-                label,
-            );
-            hits.push(Hit {
-                bounds: r,
-                action: UiAction::SetNowPlayingMode(mode),
-            });
-        }
-    } else {
-        let half_w = (seg_w - 6.0) * 0.5;
-        let song_rect = Rect::new(seg_rect.x + 3.0, seg_rect.y + 3.0, half_w, seg_h - 6.0);
-        let lyrics_seg_rect = Rect::new(
-            seg_rect.x + 3.0 + half_w,
-            seg_rect.y + 3.0,
-            half_w,
-            seg_h - 6.0,
-        );
-        let active_seg = match effective_mode {
-            NowPlayingMode::Lyrics => lyrics_seg_rect,
-            _ => song_rect,
-        };
-        scene.solid(
-            active_seg,
-            15.0,
-            color(
-                state.glass_config.pill_color,
-                state.glass_config.pill_opacity.clamp(0.14, 0.45),
-            ),
-        );
-        for (r, label, mode) in [
-            (song_rect, "Song", NowPlayingMode::Song),
-            (lyrics_seg_rect, "Lyrics", NowPlayingMode::Lyrics),
-        ] {
-            scene.text_styled(
-                Rect::new(r.x, r.y + 7.0, r.w, 18.0),
-                13.0,
-                TextWeight::Bold,
-                TextAlign::Center,
-                pal.text_primary,
-                label,
-            );
-            hits.push(Hit {
-                bounds: r,
-                action: UiAction::SetNowPlayingMode(mode),
-            });
-        }
     }
 
     let title = if state.playback.title.is_empty() {
@@ -6337,15 +6813,32 @@ fn compose_now_playing(
     } else {
         &state.playback.artist
     };
+    let (title_y, title_size, title_w) = if layout == PlayerLayout::ReflectModern && beside {
+        (info_y - 48.0, 36.0, col_w)
+    } else {
+        (info_y, 24.0, col_w - 150.0)
+    };
+    // Shrink long titles a little before cutting them.
+    let estimated = title.chars().count() as f32 * title_size * 0.56;
+    let title_size = title_size * (title_w / estimated.max(1.0)).clamp(0.74, 1.0);
     scene.text_styled(
-        Rect::new(col_x, info_y, col_w - 102.0, 32.0),
-        24.0,
+        Rect::new(col_x, title_y, title_w, title_size + 8.0),
+        title_size,
         TextWeight::Bold,
         TextAlign::Left,
         pal.text_primary,
         title,
     );
-    let artist_rect = Rect::new(col_x, info_y + 32.0, col_w - 102.0, 22.0);
+    let artist_rect = Rect::new(
+        col_x,
+        if title_w < col_w {
+            info_y + 32.0
+        } else {
+            info_y + 14.0
+        },
+        col_w - 150.0,
+        22.0,
+    );
     scene.text_styled(
         artist_rect,
         16.0,
@@ -6361,30 +6854,50 @@ fn compose_now_playing(
         });
     }
 
-    glass_circle_button(
-        scene,
-        hits,
-        Rect::new(col_x + col_w - 92.0, info_y + 6.0, 40.0, 40.0),
-        Icon::More,
-        UiAction::MoreMenu,
-        false,
-        &state.hover,
-        pal,
-    );
-    glass_circle_button(
-        scene,
-        hits,
-        Rect::new(col_x + col_w - 44.0, info_y + 6.0, 40.0, 40.0),
-        if state.playback.liked {
-            Icon::HeartFilled
-        } else {
-            Icon::Heart
-        },
-        UiAction::ToggleLike,
-        state.playback.liked,
-        &state.hover,
-        pal,
-    );
+    let more = Rect::new(col_x + col_w - 40.0, info_y + 6.0, 40.0, 40.0);
+    for (offset, icon, action, active) in [
+        (
+            96.0,
+            Icon::Dislike,
+            UiAction::ToggleDislike,
+            state.playback.disliked,
+        ),
+        (
+            48.0,
+            if state.playback.liked {
+                Icon::HeartFilled
+            } else {
+                Icon::Heart
+            },
+            UiAction::ToggleLike,
+            state.playback.liked,
+        ),
+        (
+            0.0,
+            Icon::More,
+            if state.playback.id.is_empty() {
+                UiAction::MoreMenu
+            } else {
+                UiAction::OpenContextMenu {
+                    track_id: state.playback.id.clone(),
+                    x: more.x,
+                    y: more.y + 44.0,
+                }
+            },
+            false,
+        ),
+    ] {
+        glass_circle_button(
+            scene,
+            hits,
+            Rect::new(more.x - offset, more.y, more.w, more.h),
+            icon,
+            action,
+            active,
+            &state.hover,
+            pal,
+        );
+    }
 
     let duration = state.playback.duration_ns;
     let progress = state.preview_seek.unwrap_or_else(|| {
@@ -6395,6 +6908,7 @@ fn compose_now_playing(
         }
     });
     let scrub_rect = Rect::new(col_x, scrub_y, col_w, 22.0);
+    compose_buffered(scene, scrub_rect, state);
     if (state.player_config.slider_style == SliderStyle::Wavy || state.player_config.wavy_seek_bar)
         && duration > 0
     {
@@ -6442,7 +6956,7 @@ fn compose_now_playing(
         TextWeight::Bold,
         TextAlign::Left,
         pal.text_secondary,
-        format_time(state.playback.position_ns),
+        format_time(shown_position(state)),
     );
     scene.text_styled(
         Rect::new(col_x + col_w - 64.0, time_y + 4.0, 64.0, 18.0),
@@ -6455,10 +6969,8 @@ fn compose_now_playing(
 
     let badge_text = if !state.playback.codec_badge.is_empty() {
         state.playback.codec_badge.clone()
-    } else if state.playback.buffering {
+    } else if state.playback.buffering || state.playback.has_track {
         "BUFFERING".to_owned()
-    } else if state.playback.has_track {
-        "OPUS - 48.0kHz".to_owned()
     } else {
         "READY".to_owned()
     };
@@ -6504,7 +7016,7 @@ fn compose_now_playing(
     transport_icon_button(
         scene,
         hits,
-        Rect::new(center_x - 126.0, transport_y + 8.0, 48.0, 48.0),
+        Rect::new(center_x - 104.0, transport_y + 8.0, 48.0, 48.0),
         Icon::Previous,
         UiAction::Previous,
         &state.hover,
@@ -6526,15 +7038,55 @@ fn compose_now_playing(
     transport_icon_button(
         scene,
         hits,
-        Rect::new(center_x + 78.0, transport_y + 8.0, 48.0, 48.0),
+        Rect::new(center_x + 56.0, transport_y + 8.0, 48.0, 48.0),
         Icon::Next,
         UiAction::Next,
         &state.hover,
         pal,
     );
+    let side = (col_w * 0.5 - 20.0).min(172.0);
+    for (cx, icon, action, active) in [
+        (
+            center_x - side,
+            Icon::Shuffle,
+            UiAction::ToggleShuffle,
+            state.shuffle,
+        ),
+        (
+            center_x + side,
+            if state.playback.repeat_mode == 2 {
+                Icon::RepeatOne
+            } else {
+                Icon::Repeat
+            },
+            UiAction::ToggleRepeat,
+            state.playback.repeat_mode > 0,
+        ),
+    ] {
+        let button = Rect::new(cx - 20.0, transport_y + 12.0, 40.0, 40.0);
+        if is_hovered(&state.hover, &action) {
+            scene.solid(button, 20.0, color(0xFFFFFF, 0.12));
+        }
+        scene.icon(
+            button.inset(8.0),
+            icon,
+            if active { pal.accent } else { pal.white },
+        );
+        if active {
+            scene.solid(
+                Rect::new(cx - 2.0, button.y + 37.0, 4.0, 4.0),
+                2.0,
+                pal.accent,
+            );
+        }
+        hits.push(Hit {
+            bounds: button,
+            action,
+        });
+    }
 
-    if state.player_config.show_volume_bar {
-        let vol_pill = Rect::new(col_x, vol_y, col_w - 50.0, 34.0);
+    if show_volume {
+        let vol_pill = Rect::new(col_x, vol_y, col_w, 34.0);
         scene.glass_styled(Glass {
             bounds: vol_pill,
             radius: 17.0,
@@ -6592,21 +7144,21 @@ fn compose_now_playing(
             bounds: vol_pill,
             action: UiAction::Volume(0.0),
         });
-        glass_circle_button(
-            scene,
-            hits,
-            Rect::new(col_x + col_w - 38.0, vol_y - 2.0, 38.0, 38.0),
-            Icon::Output,
-            UiAction::AudioOutput,
-            false,
-            &state.hover,
-            pal,
-        );
     }
 
-    let queue_btn = Rect::new(col_x + 8.0, bar_y, 40.0, 40.0);
-    let lyrics_btn = Rect::new(col_x + col_w - 48.0, bar_y, 40.0, 40.0);
-    let mid_bar = Rect::new(center_x - 84.0, bar_y, 168.0, 40.0);
+    let queue_btn = Rect::new(col_x, bar_y, 40.0, 40.0);
+    let lyrics_btn = Rect::new(col_x + col_w - 40.0, bar_y, 40.0, 40.0);
+    let sleep_w = if state.sleep_label.is_some() {
+        46.0
+    } else {
+        0.0
+    };
+    let mid_bar = Rect::new(
+        center_x - 84.0 - sleep_w * 0.5,
+        bar_y,
+        168.0 + sleep_w,
+        40.0,
+    );
     scene.glass_styled(Glass {
         bounds: mid_bar,
         radius: 20.0,
@@ -6618,69 +7170,89 @@ fn compose_now_playing(
         shadow: 0.26,
         is_side_panel: false,
     });
-    let drawer_showing = has_drawer && state.drawer != DrawerTab::None;
-    glass_circle_button(
-        scene,
-        hits,
-        queue_btn,
-        Icon::Queue,
-        UiAction::SetDrawer(if drawer_showing && state.drawer == DrawerTab::Queue {
-            DrawerTab::None
-        } else {
-            DrawerTab::Queue
-        }),
-        drawer_showing && state.drawer == DrawerTab::Queue,
-        &state.hover,
-        pal,
-    );
-    footer_icon_button(
-        scene,
-        hits,
-        Rect::new(mid_bar.x + 6.0, mid_bar.y + 3.0, 50.0, 34.0),
-        Icon::Output,
-        UiAction::AudioOutput,
-        false,
-        &state.hover,
-        pal,
-    );
-    footer_icon_button(
-        scene,
-        hits,
-        Rect::new(mid_bar.x + 59.0, mid_bar.y + 3.0, 50.0, 34.0),
-        Icon::Equalizer,
-        UiAction::SetDrawer(if drawer_showing && state.drawer == DrawerTab::Equalizer {
-            DrawerTab::None
-        } else {
-            DrawerTab::Equalizer
-        }),
-        drawer_showing && state.drawer == DrawerTab::Equalizer,
-        &state.hover,
-        pal,
-    );
-    footer_icon_button(
-        scene,
-        hits,
-        Rect::new(mid_bar.x + 112.0, mid_bar.y + 3.0, 50.0, 34.0),
-        Icon::Timer,
-        UiAction::SleepTimer,
-        false,
-        &state.hover,
-        pal,
-    );
-    glass_circle_button(
-        scene,
-        hits,
-        lyrics_btn,
-        Icon::Lyrics,
-        UiAction::SetDrawer(if drawer_showing && state.drawer == DrawerTab::Lyrics {
-            DrawerTab::None
-        } else {
-            DrawerTab::Lyrics
-        }),
-        drawer_showing && state.drawer == DrawerTab::Lyrics,
-        &state.hover,
-        pal,
-    );
+    let showing = |tab| has_drawer && state.drawer == tab;
+    let toggle_drawer = |tab| UiAction::SetDrawer(if showing(tab) { DrawerTab::None } else { tab });
+    for (button, icon, tab) in [
+        (queue_btn, Icon::Queue, DrawerTab::Queue),
+        (lyrics_btn, Icon::Lyrics, DrawerTab::Lyrics),
+    ] {
+        glass_circle_button(
+            scene,
+            hits,
+            button,
+            icon,
+            toggle_drawer(tab),
+            showing(tab),
+            &state.hover,
+            pal,
+        );
+    }
+    for (offset, icon, action, active) in [
+        (6.0, Icon::Output, UiAction::AudioOutput, false),
+        (
+            59.0,
+            Icon::Equalizer,
+            toggle_drawer(DrawerTab::Equalizer),
+            showing(DrawerTab::Equalizer),
+        ),
+        (
+            112.0,
+            Icon::Timer,
+            UiAction::SleepTimer,
+            state.sleep_label.is_some(),
+        ),
+    ] {
+        footer_icon_button(
+            scene,
+            hits,
+            Rect::new(mid_bar.x + offset, mid_bar.y + 3.0, 50.0, 34.0),
+            icon,
+            action,
+            active,
+            &state.hover,
+            pal,
+        );
+    }
+    if let Some(label) = &state.sleep_label {
+        scene.text_styled(
+            Rect::new(mid_bar.x + 162.0, mid_bar.y + 12.0, sleep_w + 2.0, 16.0),
+            12.0,
+            TextWeight::Bold,
+            TextAlign::Left,
+            pal.accent,
+            label,
+        );
+    }
+
+    if state.player_config.show_next_track
+        && !lyrics_beside
+        && effective_mode == NowPlayingMode::Song
+        && let Some(next) = &state.next_track
+        && col_x - 44.0 >= 250.0
+        && (!beside || height - (pane.y + pane.h) >= 74.0 || layout == PlayerLayout::ReflectModern)
+    {
+        compose_up_next(
+            scene,
+            hits,
+            height,
+            (col_x - 44.0).min(300.0),
+            next,
+            state,
+            pal,
+        );
+    }
+
+    let mut lyrics_overflow = 0.0;
+    if lyrics_beside {
+        let left = col_x + col_w + (area_w * 0.06).clamp(36.0, 90.0);
+        let body = Rect::new(
+            left,
+            76.0,
+            (area_w - left - 44.0).max(220.0),
+            height - 100.0,
+        );
+        lyrics_overflow = compose_live_lyrics(scene, hits, body, 1.45, state, pal);
+    }
 
     if state.quality_menu_open {
         let menu_w = 276.0;
@@ -6735,6 +7307,10 @@ fn compose_now_playing(
         }
     }
 
+    if !state.quality_menu_open {
+        compose_layout_menu(scene, hits, area_w, height, state, pal);
+    }
+
     if has_drawer {
         let slide_off = (1.0 - drawer_anim) * (full_drawer_w + 36.0);
         let wobble_y = (drawer_anim - 1.0) * -10.0;
@@ -6749,7 +7325,388 @@ fn compose_now_playing(
             video_viewport,
         );
     }
-    (0.0, video_viewport)
+    (lyrics_overflow, video_viewport)
+}
+
+/// What lies behind the controls of each layout.
+#[expect(clippy::too_many_arguments)]
+fn compose_now_playing_backdrop(
+    scene: &mut Scene,
+    full: Rect,
+    area_w: f32,
+    beside: bool,
+    layout: PlayerLayout,
+    frame: Option<Rect>,
+    state: &UiViewState,
+    pal: &Palette,
+) {
+    let image = state.playback.image;
+    let glass = state.player_config.glass_background;
+    match layout {
+        PlayerLayout::Hero => {
+            scene.artwork_or_image(full, 0.0, image);
+            scene.edge_blur(
+                Rect::new(0.0, full.h * 0.42, full.w, full.h * 0.58),
+                -1.0,
+                0.94,
+            );
+            scene.solid(full, 0.0, color(0x05070B, 0.34));
+        }
+        PlayerLayout::ReflectModern if beside => {
+            scene.soft_artwork(full, image);
+            let art_w = (area_w * 0.60).min(full.h * 1.25);
+            scene.artwork_fading(Rect::new(0.0, 0.0, art_w, full.h), image, 0.45);
+            let from = art_w * 0.50;
+            let rest = full.w - from;
+            scene.melt_right(
+                Rect::new(from, 0.0, rest, full.h),
+                (art_w - from) / rest.max(1.0),
+                1.40,
+                color(0x06080D, 0.56),
+            );
+        }
+        PlayerLayout::ReflectModern => {
+            scene.soft_artwork(full, image);
+            let art_h = full.h * 0.68;
+            scene.artwork_fading(Rect::new(0.0, 0.0, full.w, art_h), image, -0.40);
+            scene.melt_down(
+                Rect::new(0.0, full.h * 0.20, full.w, full.h * 0.80),
+                1.40,
+                color(0x06080D, 0.66),
+            );
+        }
+        PlayerLayout::ReflectGlass => {
+            scene.soft_artwork(full, image);
+            // Seen through the blur and the pane, these turn into a glow that follows the song.
+            compose_spectrum(
+                scene,
+                Rect::new(0.0, full.h * 0.60, area_w, full.h * 0.40),
+                state.levels,
+                0.0,
+                color(0xFFFFFF, 0.17),
+            );
+            scene.backdrop_blur(full, 0.94, 1.65, color(0x06080D, 0.30));
+        }
+        PlayerLayout::ReflectPulse => {
+            scene.soft_artwork(full, image);
+            scene.solid(full, 0.0, color(0x05070B, 0.40));
+            if let Some(frame) = frame {
+                let bass = bass_level(state.levels);
+                let glow = frame.inset(frame.w * -(0.10 + 0.22 * bass));
+                scene.solid(glow, glow.w * 0.5, color(0xFFFFFF, 0.06 + 0.26 * bass));
+            }
+            scene.backdrop_blur(full, 1.0, 1.55, color(0x06080D, 0.40));
+        }
+        PlayerLayout::AppleMusic => {
+            scene.soft_artwork(full, image);
+            scene.backdrop_blur(full, 1.0, 1.60, color(0x06080D, 0.42));
+        }
+        _ if glass => {
+            scene.artwork_or_image(full, 0.0, image);
+            scene.backdrop_blur(full, 1.0, 1.32, color(0x06080D, 0.48));
+        }
+        _ => scene.solid(full, 0.0, pal.bg),
+    }
+}
+
+fn compose_now_playing_art(
+    scene: &mut Scene,
+    art: Rect,
+    layout: PlayerLayout,
+    state: &UiViewState,
+) {
+    let image = state.playback.image;
+    let art = if layout == PlayerLayout::ReflectPulse {
+        art.inset(art.w * -0.035 * bass_level(state.levels))
+    } else {
+        art
+    };
+    let radius = match layout {
+        PlayerLayout::Vinyl | PlayerLayout::ReflectPulse => art.w * 0.5,
+        PlayerLayout::AppleMusic => 14.0,
+        PlayerLayout::AppleMusicV2 => 18.0,
+        PlayerLayout::Compact => 16.0,
+        PlayerLayout::ReflectGlass => 28.0,
+        _ => 24.0,
+    };
+    if state.player_config.artwork_shadow {
+        scene.shadow(
+            Rect::new(art.x, art.y + 10.0, art.w, art.h),
+            radius,
+            26.0,
+            0.54,
+        );
+    }
+    match layout {
+        PlayerLayout::Vinyl => {
+            let rim = art.inset(-8.0);
+            scene.solid(rim, rim.w * 0.5, color(0x0A0C12, 0.96));
+            scene.border(rim, rim.w * 0.5, 2.0, color(0xFFFFFF, 0.14));
+            scene.artwork_disc(art, image, state.anim.vinyl_angle);
+            for inset in [0.06, 0.14, 0.22] {
+                let groove = art.inset(art.w * inset);
+                scene.border(groove, groove.w * 0.5, 1.0, color(0xFFFFFF, 0.10));
+            }
+            let hole_s = (art.w * 0.16).clamp(24.0, 56.0);
+            let hole = art.inset((art.w - hole_s) * 0.5);
+            scene.solid(hole, hole_s * 0.5, color(0x0A0C12, 0.94));
+            scene.border(hole, hole_s * 0.5, 2.0, color(0xFFFFFF, 0.24));
+        }
+        PlayerLayout::ReflectPulse => {
+            compose_radial_spectrum(scene, art, state.levels);
+            scene.artwork_disc(art, image, 0.0);
+            scene.border(art, radius, 1.5, color(0xFFFFFF, 0.20));
+        }
+        _ => scene.artwork_or_image(art, radius, image),
+    }
+}
+
+/// How hard the lowest frequencies hit right now, from zero to one.
+fn bass_level(levels: &[f32]) -> f32 {
+    let bass = &levels[..levels.len().min(8)];
+    if bass.is_empty() {
+        return 0.0;
+    }
+    (bass.iter().sum::<f32>() / bass.len() as f32).clamp(0.0, 1.0)
+}
+
+fn compose_spectrum(scene: &mut Scene, bounds: Rect, levels: &[f32], gap: f32, ink: Color) {
+    if levels.is_empty() {
+        return;
+    }
+    let step = bounds.w / levels.len() as f32;
+    let bar_w = (step - gap).max(1.5);
+    for (i, level) in levels.iter().enumerate() {
+        let h = (bounds.h * level.clamp(0.0, 1.0)).max(bar_w.min(4.0));
+        scene.solid(
+            Rect::new(
+                bounds.x + i as f32 * step + (step - bar_w) * 0.5,
+                bounds.y + bounds.h - h,
+                bar_w,
+                h,
+            ),
+            (bar_w * 0.5).min(6.0),
+            ink,
+        );
+    }
+}
+
+/// Bars around a disc, the bass on top and the same on both sides.
+fn compose_radial_spectrum(scene: &mut Scene, disc: Rect, levels: &[f32]) {
+    if levels.is_empty() {
+        return;
+    }
+    let center = [disc.x + disc.w * 0.5, disc.y + disc.h * 0.5];
+    let inner = disc.w * 0.5 + 12.0;
+    let reach = disc.w * 0.22;
+    let step = std::f32::consts::PI / levels.len() as f32;
+    let thickness = (inner * step * 0.52).clamp(2.0, 6.0);
+    for (i, level) in levels.iter().enumerate() {
+        let level = level.clamp(0.0, 1.0);
+        let turn = (i as f32 + 0.5) * step;
+        let ink = color(0xFFFFFF, 0.42 + 0.52 * level);
+        for side in [-1.0, 1.0] {
+            let (sin, cos) = (turn * side).sin_cos();
+            let at = |r: f32| [center[0] + sin * r, center[1] - cos * r];
+            scene.bar(at(inner), at(inner + 0.5 + reach * level), thickness, ink);
+        }
+    }
+}
+
+fn compose_mode_switch(
+    scene: &mut Scene,
+    hits: &mut Vec<Hit>,
+    area_w: f32,
+    active: NowPlayingMode,
+    state: &UiViewState,
+    pal: &Palette,
+) {
+    let modes: &[(&str, NowPlayingMode)] = if state.player_config.video_enabled {
+        &[
+            ("Song", NowPlayingMode::Song),
+            ("Video", NowPlayingMode::Video),
+            ("Lyrics", NowPlayingMode::Lyrics),
+        ]
+    } else {
+        &[
+            ("Song", NowPlayingMode::Song),
+            ("Lyrics", NowPlayingMode::Lyrics),
+        ]
+    };
+    let part_w = if modes.len() == 3 { 80.0 } else { 83.0 };
+    let bar_w = part_w * modes.len() as f32 + 6.0;
+    let bar = Rect::new((area_w - bar_w) * 0.5, 20.0, bar_w, 36.0);
+    scene.glass_styled(Glass {
+        bounds: bar,
+        radius: 18.0,
+        tint: color(state.glass_config.surface_tint, 0.44),
+        lens: 16.0,
+        rim: 0.22,
+        saturation: 1.50,
+        aberration: 0.045,
+        shadow: 0.24,
+        is_side_panel: false,
+    });
+    for (i, (label, mode)) in modes.iter().enumerate() {
+        let part = Rect::new(
+            bar.x + 3.0 + i as f32 * part_w,
+            bar.y + 3.0,
+            part_w,
+            bar.h - 6.0,
+        );
+        if *mode == active {
+            scene.solid(
+                part,
+                15.0,
+                color(
+                    state.glass_config.pill_color,
+                    state.glass_config.pill_opacity.clamp(0.14, 0.45),
+                ),
+            );
+        }
+        scene.text_styled(
+            Rect::new(part.x, part.y + 7.0, part.w, 18.0),
+            13.0,
+            TextWeight::Bold,
+            TextAlign::Center,
+            pal.text_primary,
+            *label,
+        );
+        hits.push(Hit {
+            bounds: part,
+            action: UiAction::SetNowPlayingMode(*mode),
+        });
+    }
+}
+
+/// The list of layouts, opened from the corner of Now Playing.
+fn compose_layout_menu(
+    scene: &mut Scene,
+    hits: &mut Vec<Hit>,
+    area_w: f32,
+    height: f32,
+    state: &UiViewState,
+    pal: &Palette,
+) {
+    if !state.layout_menu_open {
+        return;
+    }
+    let step = ((height - 150.0) / PlayerLayout::ALL.len() as f32).clamp(44.0, 58.0);
+    let menu = Rect::new(
+        area_w - 22.0 - 264.0,
+        68.0,
+        264.0,
+        44.0 + step * PlayerLayout::ALL.len() as f32 + 6.0,
+    );
+    scene.shadow(
+        Rect::new(menu.x, menu.y + 8.0, menu.w, menu.h),
+        22.0,
+        28.0,
+        0.62,
+    );
+    scene.solid(menu, 22.0, color(0x0D1018, 0.97));
+    scene.border(menu, 22.0, 1.5, color(0xFFFFFF, 0.14));
+    // Clicks between two rows must not reach what is below the menu.
+    hits.push(Hit {
+        bounds: menu,
+        action: UiAction::ToggleLayoutMenu,
+    });
+    scene.text_styled(
+        Rect::new(menu.x + 18.0, menu.y + 15.0, menu.w - 36.0, 18.0),
+        13.0,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_secondary,
+        "Now Playing look",
+    );
+    for (i, layout) in PlayerLayout::ALL.into_iter().enumerate() {
+        let row = Rect::new(
+            menu.x + 8.0,
+            menu.y + 44.0 + i as f32 * step,
+            menu.w - 16.0,
+            step - 4.0,
+        );
+        compose_layout_choice(scene, hits, row, layout, state, pal);
+    }
+}
+
+fn compose_up_next(
+    scene: &mut Scene,
+    hits: &mut Vec<Hit>,
+    height: f32,
+    width: f32,
+    next: &UiTrack,
+    state: &UiViewState,
+    pal: &Palette,
+) {
+    let card = Rect::new(22.0, height - 72.0, width, 54.0);
+    let hovered = is_hovered(&state.hover, &UiAction::Next)
+        && card.contains(state.cursor[0], state.cursor[1]);
+    scene.glass_styled(Glass {
+        bounds: card,
+        radius: 18.0,
+        tint: color(
+            state.glass_config.surface_tint,
+            if hovered { 0.24 } else { 0.40 },
+        ),
+        lens: 16.0,
+        rim: 0.22,
+        saturation: 1.50,
+        aberration: 0.04,
+        shadow: 0.24,
+        is_side_panel: false,
+    });
+    scene.image(
+        Rect::new(card.x + 7.0, card.y + 7.0, 40.0, 40.0),
+        11.0,
+        next.image,
+    );
+    scene.text_styled(
+        Rect::new(card.x + 57.0, card.y + 9.0, card.w - 70.0, 16.0),
+        11.0,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_secondary,
+        "Up next",
+    );
+    scene.text_styled(
+        Rect::new(card.x + 57.0, card.y + 25.0, card.w - 70.0, 18.0),
+        13.0,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_primary,
+        &next.title,
+    );
+    hits.push(Hit {
+        bounds: card,
+        action: UiAction::Next,
+    });
+}
+
+/// Where the song is, or where it would be if the person let go of the seek bar.
+fn shown_position(state: &UiViewState) -> u64 {
+    state
+        .preview_seek
+        .map_or(state.playback.position_ns, |fraction| {
+            (state.playback.duration_ns as f64 * f64::from(fraction.clamp(0.0, 1.0))) as u64
+        })
+}
+
+/// The part of the seek bar that can play without waiting for the network.
+fn compose_buffered(scene: &mut Scene, bounds: Rect, state: &UiViewState) {
+    let buffered = state.playback.buffered.clamp(0.0, 1.0);
+    if state.playback.duration_ns > 0 && buffered > 0.005 {
+        scene.solid(
+            Rect::new(
+                bounds.x,
+                bounds.y + bounds.h * 0.5 - 2.5,
+                bounds.w * buffered,
+                5.0,
+            ),
+            2.5,
+            color(0xFFFFFF, 0.20),
+        );
+    }
 }
 
 fn compose_cinema_lyrics(
@@ -6771,97 +7728,7 @@ fn compose_cinema_lyrics(
         pal,
     );
 
-    let video_enabled = state.player_config.video_enabled;
-    let seg_w = if video_enabled { 246.0 } else { 172.0 };
-    let seg_h = 36.0;
-    let seg_rect = Rect::new((width - seg_w) * 0.5, 20.0, seg_w, seg_h);
-    scene.glass_styled(Glass {
-        bounds: seg_rect,
-        radius: 18.0,
-        tint: color(state.glass_config.surface_tint, 0.44),
-        lens: 16.0,
-        rim: 0.22,
-        saturation: 1.50,
-        aberration: 0.045,
-        shadow: 0.24,
-        is_side_panel: false,
-    });
-    if video_enabled {
-        let third_w = (seg_w - 6.0) / 3.0;
-        let song_rect = Rect::new(seg_rect.x + 3.0, seg_rect.y + 3.0, third_w, seg_h - 6.0);
-        let video_rect = Rect::new(
-            seg_rect.x + 3.0 + third_w,
-            seg_rect.y + 3.0,
-            third_w,
-            seg_h - 6.0,
-        );
-        let lyrics_seg_rect = Rect::new(
-            seg_rect.x + 3.0 + third_w * 2.0,
-            seg_rect.y + 3.0,
-            third_w,
-            seg_h - 6.0,
-        );
-        scene.solid(
-            lyrics_seg_rect,
-            15.0,
-            color(
-                state.glass_config.pill_color,
-                state.glass_config.pill_opacity.clamp(0.14, 0.45),
-            ),
-        );
-        for (r, label, mode) in [
-            (song_rect, "Song", NowPlayingMode::Song),
-            (video_rect, "Video", NowPlayingMode::Video),
-            (lyrics_seg_rect, "Lyrics", NowPlayingMode::Lyrics),
-        ] {
-            scene.text_styled(
-                Rect::new(r.x, r.y + 7.0, r.w, 18.0),
-                13.0,
-                TextWeight::Bold,
-                TextAlign::Center,
-                pal.text_primary,
-                label,
-            );
-            hits.push(Hit {
-                bounds: r,
-                action: UiAction::SetNowPlayingMode(mode),
-            });
-        }
-    } else {
-        let half_w = (seg_w - 6.0) * 0.5;
-        let song_rect = Rect::new(seg_rect.x + 3.0, seg_rect.y + 3.0, half_w, seg_h - 6.0);
-        let lyrics_seg_rect = Rect::new(
-            seg_rect.x + 3.0 + half_w,
-            seg_rect.y + 3.0,
-            half_w,
-            seg_h - 6.0,
-        );
-        scene.solid(
-            lyrics_seg_rect,
-            15.0,
-            color(
-                state.glass_config.pill_color,
-                state.glass_config.pill_opacity.clamp(0.14, 0.45),
-            ),
-        );
-        for (r, label, mode) in [
-            (song_rect, "Song", NowPlayingMode::Song),
-            (lyrics_seg_rect, "Lyrics", NowPlayingMode::Lyrics),
-        ] {
-            scene.text_styled(
-                Rect::new(r.x, r.y + 7.0, r.w, 18.0),
-                13.0,
-                TextWeight::Bold,
-                TextAlign::Center,
-                pal.text_primary,
-                label,
-            );
-            hits.push(Hit {
-                bounds: r,
-                action: UiAction::SetNowPlayingMode(mode),
-            });
-        }
-    }
+    compose_mode_switch(scene, hits, width, NowPlayingMode::Lyrics, state, pal);
 
     let slide_x = state.anim.mode_slide.value * 12.0;
     let left_x = (width * 0.06).clamp(32.0, 96.0) + slide_x;
@@ -6919,6 +7786,7 @@ fn compose_cinema_lyrics(
         }
     });
     let scrub_y = meta_y + 52.0;
+    compose_buffered(scene, Rect::new(left_x, scrub_y, art_size, 18.0), state);
     compose_slider(
         scene,
         hits,
@@ -6965,6 +7833,18 @@ fn compose_cinema_lyrics(
     let right_x = left_x + art_size + (width * 0.06).clamp(36.0, 84.0);
     let right_w = (width - right_x - 40.0).max(240.0);
     let body = Rect::new(right_x, 82.0, right_w, (height - 116.0).max(160.0));
+    compose_live_lyrics(scene, hits, body, 1.65, state, pal)
+}
+
+/// Lyrics that follow the song. Returns how far they can be scrolled.
+fn compose_live_lyrics(
+    scene: &mut Scene,
+    hits: &mut Vec<Hit>,
+    body: Rect,
+    magnify: f32,
+    state: &UiViewState,
+    pal: &Palette,
+) -> f32 {
     if state.lyrics.is_empty() {
         scene.text_styled(
             Rect::new(body.x, body.y + body.h * 0.42, body.w, 34.0),
@@ -6983,7 +7863,7 @@ fn compose_cinema_lyrics(
         state.playback.position_ns,
         state.playback.duration_ns,
     );
-    let active_size = (state.lyrics_config.text_size * 1.65).clamp(30.0, 44.0);
+    let active_size = (state.lyrics_config.text_size * magnify).clamp(24.0, 44.0);
     let line_step = (active_size + 24.0).max(58.0);
     let base_step = (state.lyrics_config.text_size.clamp(16.0, 36.0) + 20.0).max(38.0);
     let scale_ratio = line_step / base_step;
@@ -6998,11 +7878,14 @@ fn compose_cinema_lyrics(
         let lag = (1.0 - pop) * (dist.min(4.0) * 3.5);
         let y = anchor_y + (i as f32) * line_step - scroll_px + if is_active { pop_y } else { lag };
         let size = if is_active {
-            (active_size * (0.96 + 0.06 * pop)).clamp(28.0, 48.0)
+            active_size * (0.96 + 0.06 * pop)
         } else {
             let shrink = (1.0 - dist.min(5.0) * 0.04).clamp(0.76, 0.90);
-            (active_size * shrink).max(22.0)
+            active_size * shrink
         };
+        // Lines are never wrapped, so shrink the ones that would not fit.
+        let estimated = line.text.chars().count() as f32 * size * 0.54;
+        let size = size * (body.w / estimated.max(1.0)).clamp(0.55, 1.0);
         if y < body.y || y + size + 8.0 > body.y + body.h {
             continue;
         }
@@ -7160,7 +8043,7 @@ fn compose_drawer(
     match active_drawer {
         DrawerTab::Queue => {
             compose_queue_drawer(scene, hits, body, state, pal);
-            ((state.queue.len() as f32) * 60.0 - body.h).max(0.0)
+            ((state.queue.len() as f32) * 60.0 - (body.h - QUEUE_HEADER_H)).max(0.0)
         }
         DrawerTab::Lyrics => {
             compose_lyrics_drawer(scene, hits, body, state, pal);
@@ -7175,6 +8058,8 @@ fn compose_drawer(
         DrawerTab::None => 0.0,
     }
 }
+
+const QUEUE_HEADER_H: f32 = 44.0;
 
 fn compose_queue_drawer(
     scene: &mut Scene,
@@ -7194,6 +8079,66 @@ fn compose_queue_drawer(
         );
         return;
     }
+    let waiting = state
+        .queue
+        .len()
+        .saturating_sub(state.queue_index.map_or(0, |index| index + 1));
+    scene.text_styled(
+        Rect::new(body.x + 4.0, body.y + 8.0, body.w - 210.0, 18.0),
+        13.0,
+        TextWeight::Bold,
+        TextAlign::Left,
+        pal.text_secondary,
+        match waiting {
+            0 => String::from("Last song"),
+            1 => String::from("1 song up next"),
+            count => format!("{count} songs up next"),
+        },
+    );
+    for (rect, label, action, active) in [
+        (
+            Rect::new(body.x + body.w - 170.0, body.y, 98.0, 32.0),
+            "Autoplay",
+            UiAction::ToggleAutoplay,
+            state.autoplay,
+        ),
+        (
+            Rect::new(body.x + body.w - 64.0, body.y, 64.0, 32.0),
+            "Clear",
+            UiAction::ClearQueue,
+            false,
+        ),
+    ] {
+        scene.solid(
+            rect,
+            16.0,
+            if active {
+                color(0xFF2848, 0.55)
+            } else if is_hovered(&state.hover, &action) {
+                color(0xFFFFFF, 0.18)
+            } else {
+                color(0xFFFFFF, 0.09)
+            },
+        );
+        scene.text_styled(
+            Rect::new(rect.x, rect.y + 8.0, rect.w, 16.0),
+            12.5,
+            TextWeight::Bold,
+            TextAlign::Center,
+            pal.text_primary,
+            label,
+        );
+        hits.push(Hit {
+            bounds: rect,
+            action,
+        });
+    }
+    let body = Rect::new(
+        body.x,
+        body.y + QUEUE_HEADER_H,
+        body.w,
+        (body.h - QUEUE_HEADER_H).max(40.0),
+    );
     let row_h = 54.0;
     let step = row_h + 6.0;
     let base_y = body.y - state.drawer_scroll_y;
@@ -7221,7 +8166,7 @@ fn compose_queue_drawer(
                 track,
                 state.queue_index == Some(idx),
                 UiAction::PlayQueueTrack(idx),
-                &state.hover,
+                state,
                 pal,
             );
         });
@@ -7231,11 +8176,7 @@ fn compose_queue_drawer(
     }
 }
 
-fn active_lyric_index(
-    lyrics: &[UiLyricLine],
-    position_ns: u64,
-    duration_ns: u64,
-) -> Option<usize> {
+fn active_lyric_index(lyrics: &[UiLyricLine], position_ns: u64, duration_ns: u64) -> Option<usize> {
     if lyrics.is_empty() {
         return None;
     }
@@ -7600,7 +8541,10 @@ fn compose_card_grid(
     let row_h = card_w + 52.0;
     let mut max_y = y0;
 
-    for (i, card) in cards.iter().take(cols * 2).enumerate() {
+    // Pages that suggest things show two rows of each kind. Everywhere else, show it all.
+    let preview = matches!(state.route, Route::Tab(NavTab::Home | NavTab::Explore));
+    let limit = if preview { cols * 2 } else { usize::MAX };
+    for (i, card) in cards.iter().take(limit).enumerate() {
         let col = i % cols;
         let row = i / cols;
         let cx = x0 + col as f32 * (card_w + gap);
@@ -7624,8 +8568,13 @@ fn compose_card_grid(
             16.0
         };
         let card_bounds = Rect::new(cx, cy, card_w, row_h);
+        let more_r = Rect::new(cx + card_w - 40.0, cy + 10.0, 28.0, 28.0);
+        let more_action = card_menu_action(card.kind, &card.id, more_r.x, more_r.y + 30.0);
+        let more_hover = is_hovered(&state.hover, &more_action);
         let card_hovered = card_bounds.contains(state.cursor[0], state.cursor[1])
-            && (is_hovered(&state.hover, &open_action) || is_hovered(&state.hover, &play_action));
+            && (is_hovered(&state.hover, &open_action)
+                || is_hovered(&state.hover, &play_action)
+                || more_hover);
         let layer = begin_card_hover(scene, card_bounds, card_hovered, state, pal);
         scene.image(art_rect, radius, card.image);
         let play_rect = Rect::new(cx + card_w - 44.0, cy + card_w - 44.0, 34.0, 34.0);
@@ -7639,6 +8588,18 @@ fn compose_card_grid(
             },
         );
         scene.icon(play_rect.inset(9.0), Icon::Play, pal.white);
+        if card_hovered {
+            scene.solid(
+                more_r,
+                14.0,
+                if more_hover {
+                    pal.accent
+                } else {
+                    color(0x0B0E16, 0.82)
+                },
+            );
+            scene.icon(more_r.inset(6.0), Icon::More, pal.white);
+        }
 
         let align = if card.kind == UiItemKind::Artist {
             TextAlign::Center
@@ -7671,6 +8632,10 @@ fn compose_card_grid(
             bounds: play_rect,
             action: play_action,
         });
+        hits.push(Hit {
+            bounds: more_r,
+            action: more_action,
+        });
     }
     max_y
 }
@@ -7683,9 +8648,10 @@ fn compose_track_row(
     track: &UiTrack,
     active: bool,
     action: UiAction,
-    hover: &Option<UiAction>,
+    state: &UiViewState,
     pal: &Palette,
 ) {
+    let hover = &state.hover;
     let more_r = Rect::new(
         rect.x + rect.w - 34.0,
         rect.y + (rect.h - 28.0) * 0.5,
@@ -7727,7 +8693,13 @@ fn compose_track_row(
     scene.image(art_rect, 10.0, track.image);
 
     let text_x = art_rect.x + art_rect.w + 12.0;
-    let text_w = (rect.w - art_s - 116.0).max(60.0);
+    let download = download_of(state, &track.id);
+    let download_w = if download == UiDownload::None {
+        0.0
+    } else {
+        34.0
+    };
+    let text_w = (rect.w - art_s - 116.0 - download_w).max(60.0);
     scene.text_styled(
         Rect::new(text_x, rect.y + 10.0, text_w, 18.0),
         14.0,
@@ -7759,6 +8731,32 @@ fn compose_track_row(
             &track.duration_text,
         );
     }
+    let badge = Rect::new(
+        rect.x + rect.w - 122.0,
+        rect.y + (rect.h - 16.0) * 0.5,
+        34.0,
+        16.0,
+    );
+    match download {
+        UiDownload::None => {}
+        UiDownload::Progress(percent) => scene.text_styled(
+            badge,
+            11.5,
+            TextWeight::Bold,
+            TextAlign::Right,
+            pal.switch_green,
+            format!("{percent}%"),
+        ),
+        UiDownload::Queued | UiDownload::Done => scene.icon(
+            Rect::new(badge.x + 18.0, badge.y, 16.0, 16.0),
+            Icon::Download,
+            if download == UiDownload::Done {
+                pal.switch_green
+            } else {
+                pal.text_dim
+            },
+        ),
+    }
     if more_hover {
         scene.solid(more_r, 14.0, color(0xFFFFFF, 0.12));
     }
@@ -7782,9 +8780,10 @@ fn compose_now_playing_toast(scene: &mut Scene, area_w: f32, state: &UiViewState
     let Some(msg) = &state.status else {
         return;
     };
-    let max_w = (area_w * 0.5 - 116.0).max(120.0);
+    // Between the mode switch and the layout button.
+    let max_w = (area_w * 0.5 - 168.0).max(120.0);
     let w = (msg.len() as f32 * 7.8 + 32.0).clamp(120.0, max_w);
-    let rect = Rect::new((area_w - w - 22.0).max(76.0), 22.0, w, 32.0);
+    let rect = Rect::new((area_w - w - 74.0).max(76.0), 22.0, w, 32.0);
     scene.glass_styled(Glass {
         bounds: rect,
         radius: 16.0,
@@ -8117,7 +9116,12 @@ fn format_duration(playback: &UiPlayback) -> String {
 fn format_time(ns: u64) -> String {
     let seconds = ns / 1_000_000_000;
     if seconds >= 3600 {
-        format!("{}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
     } else {
         format!("{}:{:02}", seconds / 60, seconds % 60)
     }
@@ -8161,7 +9165,12 @@ mod tests {
             scene.set_layer(Layer::Base);
             hits.clear();
             compose_library(&mut scene, &mut hits, bounds, 900.0, &state, &pal);
-            assert!(scene.glass.iter().any(|glass| glass.bounds == card.inset(-4.0)));
+            assert!(
+                scene
+                    .glass
+                    .iter()
+                    .any(|glass| glass.bounds == card.inset(-4.0))
+            );
             assert!(scene.elements.iter().any(|element| matches!(element,
                 crate::Element::Text { x, y, .. } if card.contains(*x, *y)
             )));
@@ -8179,8 +9188,16 @@ mod tests {
         state.playback.has_track = true;
         state.playback.volume = 0.74;
         compose_ui(&mut scene, &mut hits, 1280.0, 800.0, &state);
-        let track = hits.iter().find(|hit| matches!(hit.action, UiAction::Volume(_))).unwrap().bounds;
-        let outer = scene.glass.iter().position(|glass| glass.bounds == track).unwrap();
+        let track = hits
+            .iter()
+            .find(|hit| matches!(hit.action, UiAction::Volume(_)))
+            .unwrap()
+            .bounds;
+        let outer = scene
+            .glass
+            .iter()
+            .position(|glass| glass.bounds == track)
+            .unwrap();
         assert!(scene.glass[outer + 1..].iter().any(|glass| {
             (0.0..1.0).contains(&glass.opacity)
                 && glass.bounds.x == track.x + 3.0
@@ -8196,6 +9213,94 @@ mod tests {
         assert_eq!(format_duration(&playback), "10:01:25");
         playback.live = true;
         assert_eq!(format_duration(&playback), "LIVE");
+    }
+
+    #[test]
+    fn every_now_playing_layout_keeps_its_controls_on_screen() {
+        let levels: Vec<f32> = (0..48).map(|i| i as f32 / 47.0).collect();
+        let lyrics = [UiLyricLine {
+            at_ms: Some(0),
+            text: "A line that is much longer than the space there is for it here".into(),
+            ..Default::default()
+        }];
+        let mut state = UiViewState {
+            route: Route::NowPlaying,
+            levels: &levels,
+            lyrics: &lyrics,
+            ..UiViewState::default()
+        };
+        state.playback.has_track = true;
+        state.playback.id = "song".into();
+        state.playback.duration_ns = 1_000;
+        state.next_track = Some(UiTrack::default());
+        for layout in PlayerLayout::ALL {
+            state.player_config.set_layout(layout);
+            for (w, h) in [(980.0, 640.0), (1280.0, 820.0), (2200.0, 1300.0)] {
+                let mut scene = Scene::default();
+                let mut hits = Vec::new();
+                compose_ui(&mut scene, &mut hits, w, h, &state);
+                for action in [
+                    UiAction::TogglePlay,
+                    UiAction::Previous,
+                    UiAction::ToggleShuffle,
+                    UiAction::ToggleRepeat,
+                    UiAction::ToggleLike,
+                    UiAction::ToggleDislike,
+                    UiAction::ToggleLayoutMenu,
+                    UiAction::Seek(0.0),
+                ] {
+                    let hit = hits
+                        .iter()
+                        .find(|hit| same_target(&hit.action, &action))
+                        .unwrap_or_else(|| panic!("{layout:?} has no {action:?}"));
+                    let r = hit.bounds;
+                    assert!(
+                        r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w && r.y + r.h <= h,
+                        "{layout:?} at {w}x{h}: {action:?} is at {r:?}"
+                    );
+                    let center = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+                    assert!(
+                        hit_at(&hits, center.0, center.1)
+                            .is_some_and(|top| same_target(&top, &action)),
+                        "{layout:?} at {w}x{h}: {action:?} is covered"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn song_menus_only_offer_what_applies() {
+        let mut menu = UiContextMenu {
+            track_id: "song".into(),
+            ..Default::default()
+        };
+        let labels = |menu: &UiContextMenu| {
+            context_menu_items(menu, true)
+                .into_iter()
+                .map(|(_, label, _)| label)
+                .collect::<Vec<_>>()
+        };
+        assert!(labels(&menu).contains(&"Dislike"));
+        assert!(!labels(&menu).contains(&"Go to album"));
+        assert!(!labels(&menu).contains(&"Remove from this playlist"));
+        menu.in_playlist = true;
+        menu.download = UiDownload::Done;
+        menu.recommended = true;
+        let shown = labels(&menu);
+        assert!(shown.contains(&"Remove from this playlist"));
+        assert!(shown.contains(&"Remove download"));
+        assert!(shown.contains(&"Do not recommend this"));
+        menu.kind = UiItemKind::Album;
+        assert!(labels(&menu).contains(&"Shuffle play"));
+        assert!(!labels(&menu).contains(&"Dislike"));
+    }
+
+    #[test]
+    fn the_frame_rate_slider_covers_thirty_to_three_hundred() {
+        assert_eq!(fps_from_fraction(0.0), 30);
+        assert_eq!(fps_from_fraction(1.0), 300);
+        assert_eq!(fps_from_fraction(0.5), 165);
     }
 
     #[test]
@@ -8232,10 +9337,18 @@ mod tests {
         state.player_config.video_enabled = false;
         let disabled = compose_ui(&mut scene, &mut hits, 1280.0, 820.0, &state);
         assert!(disabled.video_rect.is_none());
-        assert!(!hits.iter().any(|h| h.action == UiAction::SetNowPlayingMode(NowPlayingMode::Video)));
+        assert!(
+            !hits
+                .iter()
+                .any(|h| h.action == UiAction::SetNowPlayingMode(NowPlayingMode::Video))
+        );
         state.playback.mode = NowPlayingMode::Lyrics;
         compose_ui(&mut scene, &mut hits, 1280.0, 820.0, &state);
-        assert!(!hits.iter().any(|h| h.action == UiAction::SetNowPlayingMode(NowPlayingMode::Video)));
+        assert!(
+            !hits
+                .iter()
+                .any(|h| h.action == UiAction::SetNowPlayingMode(NowPlayingMode::Video))
+        );
         assert!(!same_target(
             &UiAction::PlayTrack {
                 id: String::from("a"),
@@ -8364,7 +9477,13 @@ mod tests {
             has_more: true,
             ..Default::default()
         };
-        compose_ui(&mut scene, &mut hits_initial, 1280.0, 2200.0, &state_initial);
+        compose_ui(
+            &mut scene,
+            &mut hits_initial,
+            1280.0,
+            2200.0,
+            &state_initial,
+        );
 
         let card_p1_before = hits_initial
             .iter()

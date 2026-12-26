@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 use symphonia::core::audio::{Channels, SampleBuffer};
 use symphonia::core::codecs::{
@@ -173,8 +173,14 @@ impl LocalDecoder {
         source: &StreamSource,
         buffering: Arc<AtomicBool>,
         cancelled: Arc<AtomicBool>,
+        buffered: Arc<AtomicU32>,
     ) -> Result<(Self, TrackInfo), String> {
-        let http = HttpMediaSource::open(source, Arc::clone(&buffering), Arc::clone(&cancelled))?;
+        let http = HttpMediaSource::open(
+            source,
+            Arc::clone(&buffering),
+            Arc::clone(&cancelled),
+            Arc::clone(&buffered),
+        )?;
         let byte_len = http.byte_len().or(source.content_length_hint);
         let mut hint = Hint::new();
         let guessed_ext = source.guessed_extension();
@@ -185,7 +191,7 @@ impl LocalDecoder {
         if let Some(ext) = guessed_ext {
             hint.with_extension(ext);
         } else if let Some(ct) = http.content_type() {
-            hint.mime_type(ct);
+            hint.mime_type(&ct);
         }
         let codec_hint = source
             .codec_hint
@@ -211,7 +217,7 @@ impl LocalDecoder {
             ) {
                 Ok(opened) => return Ok(opened),
                 Err(_) => {
-                    let retry_http = HttpMediaSource::open(source, buffering, cancelled)?;
+                    let retry_http = HttpMediaSource::open(source, buffering, cancelled, buffered)?;
                     return Self::open_media_source(
                         Box::new(retry_http),
                         hint,
@@ -296,7 +302,8 @@ impl LocalDecoder {
         };
 
         let duration_ns = duration_ns_hint.or_else(|| {
-            params.n_frames
+            params
+                .n_frames
                 .filter(|&n| n > 0)
                 .map(|frame_count| {
                     if let Some(tb) = time_base {

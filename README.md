@@ -19,7 +19,11 @@ Instead of wrapping a web page in a heavy browser, Youtube Reflect renders its e
 
 - **Smooth Launch Experience**: Opens with a clean centered logo splash screen that fades smoothly into your music feed.
 - **Full YouTube Music Browsing**: Explore Home recommendations, mood filters (`Relax`, `Energize`, `Focus`, `Workout`, and more), Radio mixes, Moods & Genres, and rich live Search that combines songs, videos, artists, albums, and playlists in parallel.
-- **Immersive Now Playing**: Switch between five customizable player layouts (`Square Artwork`, `Apple Music V2`, `Full Bleed`, `Vinyl Disc`, and `Compact`), enjoy blurred artwork backdrops, and follow along with synced lyrics.
+- **Immersive Now Playing**: Switch between nine player layouts from the button in the top right corner: `Reflect Classic`, `Reflect Modern`, `Reflect Glass` and `Reflect Pulse` (both move with the music), `Apple Music` (live lyrics beside the song), `Large Artwork`, `Full Bleed`, `Vinyl Disc`, and `Compact`.
+- **Steady Streaming**: Songs are buffered whole and the next one is prepared ahead of time. When a stream expires, its address is renewed in the same format and at the same byte, without changing quality or volume.
+- **Downloads**: Download songs, albums, and playlists from their menu or page. They appear in **Downloaded** and play from the disk.
+- **Your Queue, Your Rules**: Shuffle, repeat, autoplay of similar songs, a sleep timer, and a queue that is restored the next time you open the app.
+- **Recommendations You Control**: Like or dislike songs, remove songs from your own playlists, choose **Do not recommend this** on any card, or hide all recommended albums in **Settings > Player & Lyrics**.
 - **Customizable Liquid Glass Look**: Fine-tune blur radius, refraction, vibrancy, tint opacity, rim thickness, frost grain, and background modes in real time with a live preview.
 - **Built-In Sound Shaping**: Adjust a 10-band equalizer with instant presets (`Flat`, `Bass`, `Vocal`, `Treble`), enable real-time **Audio Normalization (-14 LUFS)** with BS.1770 K-weighted loudness metering and soft true-peak limiting, or switch to the **Dolby Atmos Spatial Audio** engine powered by **JOCForge** (`jocforge-domain`) with 7 authentic Dolby Atmos profiles (`Dynamic`, `Music (Balanced)`, `Music (Warm)`, `Music (Detailed)`, `Movie`, `Game`, `Voice`) that automatically take over from the manual 10-band EQ when active. Includes a **perceptual logarithmic volume curve** (-40 dB taper), dedicated audio output device selection, gapless playback or crossfade, and streaming quality controls.
 - **Discord Integration**: Toggle native **Discord Rich Presence** (`Listening` status with track title, artist, album artwork, live timestamps, and YouTube Music link) directly from **Settings > Discord**, and enable **Disable music during Discord streams** to automatically mute music when a Discord screen share or Go Live stream is detected (plus output device routing for private listening while streaming).
@@ -37,6 +41,8 @@ Live radio and video import require FFmpeg on your PATH or `ffmpeg.exe` beside t
 ## Graphics
 
 Choose **Settings > Graphics** to adjust anti-aliasing for Liquid Glass. The default is 4x. Select 8x or 16x for smoother refraction around curved edges, or Off for lower GPU usage. The wallpaper uses a two-pass Gaussian blur.
+
+**Maximum frame rate** limits the interface to between 30 and 300 FPS. **Monitor** follows the refresh rate of your screen. Rates above it need a graphics driver that can present without waiting for the screen.
 
 Launching the app again on Windows restores the running window from the system tray.
 
@@ -143,6 +149,8 @@ Personalize every visual and audio detail from the 5-tab Settings panel, complet
 | `Up` / `Down` | Volume up or down 5% |
 | `M` | Mute or unmute |
 | `S` | Toggle shuffle |
+| `R` | Change the repeat mode |
+| `F` / `D` | Like or dislike the current song |
 | `N` | Toggle full-screen Now Playing view |
 | `Q` / `L` / `E` | Toggle Queue, Synced Lyrics, or Equalizer drawer |
 | `Ctrl+O` / `Ctrl+Shift+O` | Open local audio files or scan a local folder (drag-and-drop also supported) |

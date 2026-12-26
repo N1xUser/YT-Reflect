@@ -230,7 +230,25 @@ impl ThumbnailAtlas {
     }
 }
 
+/// The slot of the blurred artwork among the thumbnails.
+const SOFT_ARTWORK: TextureId = TextureId(u64::MAX);
+
+/// Blurring a tiny copy is cheap, and stretching it back smoothly leaves no trace of its pixels.
+fn soften(art: &ArtworkPixels) -> ArtworkPixels {
+    use image::imageops;
+    let tiny = imageops::thumbnail(&art.rgba, 32, 32);
+    ArtworkPixels {
+        rgba: imageops::resize(
+            &imageops::blur(&tiny, 2.6),
+            THUMB_INNER,
+            THUMB_INNER,
+            imageops::FilterType::CatmullRom,
+        ),
+    }
+}
+
 pub struct Renderer {
+    soft_artwork: Option<ArtworkPixels>,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -273,6 +291,7 @@ pub struct Renderer {
     sampler: Sampler,
     targets: Targets,
     configured: bool,
+    present_modes: Vec<wgpu::PresentMode>,
 }
 
 struct Targets {
@@ -378,6 +397,7 @@ impl Renderer {
             config.format = format;
         }
         config.desired_maximum_frame_latency = 1;
+        let present_modes = surface.get_capabilities(&adapter).present_modes;
 
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Scene resources"),
@@ -638,6 +658,8 @@ impl Renderer {
             sampler,
             targets,
             configured: false,
+            present_modes,
+            soft_artwork: None,
         })
     }
 
@@ -808,7 +830,22 @@ impl Renderer {
             self.artwork_fade_start = None;
         }
         self.has_artwork = art.is_some();
+        self.soft_artwork = art.map(soften);
+        self.thumbs.evict(SOFT_ARTWORK);
         self.rebind_scene();
+    }
+
+    /// Lets frames come faster than the monitor refreshes, if the graphics card can.
+    pub fn set_unlocked(&mut self, unlocked: bool) {
+        use wgpu::PresentMode::{AutoVsync, Immediate, Mailbox};
+        let mode = [Mailbox, Immediate]
+            .into_iter()
+            .find(|mode| unlocked && self.present_modes.contains(mode))
+            .unwrap_or(AutoVsync);
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            self.configured = false;
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -834,6 +871,12 @@ impl Renderer {
 
     pub fn draw(&mut self, scene: &Scene) -> DrawResult {
         self.missing_thumbs.clear();
+        if !self.thumbs.has(SOFT_ARTWORK)
+            && let Some(soft) = self.soft_artwork.take()
+        {
+            self.upload_image(SOFT_ARTWORK, &soft);
+            self.soft_artwork = Some(soft);
+        }
         if !self.configured {
             self.surface.configure(&self.device, &self.config);
             self.configured = true;
@@ -924,7 +967,7 @@ impl Renderer {
                 tint: eb.tint,
                 radii: [0.0; 4],
                 lighting: [0.0; 4],
-                extra: [eb.strength.clamp(0.0, 1.0), 0.0, 0.0, eb.direction],
+                extra: [eb.strength.clamp(0.0, 1.0), eb.ramp, 0.0, eb.direction],
                 highlight_rgb: [0.0; 4],
             };
             let offset = stride * (MAX_GLASS + 1 + i);
@@ -1022,9 +1065,8 @@ impl Renderer {
                 );
             }
         }
-        let is_small_glass = |w: u32, h: u32| -> bool {
-            self.glass_scale >= 100 || (w as u64 * h as u64) <= 20_000
-        };
+        let is_small_glass =
+            |w: u32, h: u32| -> bool { self.glass_scale >= 100 || (w as u64 * h as u64) <= 20_000 };
         let has_scaled_glass = clips
             .iter()
             .flatten()
@@ -1184,8 +1226,14 @@ impl Renderer {
                     radius,
                     fallback,
                     opacity,
+                    fade: dissolve,
+                    angle,
                 } => {
-                    let fade = if self.has_artwork { self.artwork_fade() } else { 0.0 };
+                    let fade = if self.has_artwork {
+                        self.artwork_fade()
+                    } else {
+                        0.0
+                    };
                     if fade < 1.0 {
                         if let Some(tex_id) = *fallback
                             && let Some(uv) = self.thumbs.uv_cover(tex_id, *bounds)
@@ -1201,7 +1249,7 @@ impl Renderer {
                                 bounds: bounds.physical(scale),
                                 color: [1.0, 1.0, 1.0, *opacity],
                                 uv,
-                                style: [radius * scale, 3.0, blur, 0.0],
+                                style: [radius * scale, 3.0, blur, *dissolve],
                                 uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
                             });
                         } else if !self.has_artwork {
@@ -1222,7 +1270,7 @@ impl Renderer {
                             bounds: bounds.physical(scale),
                             color: [1.0, 1.0, 1.0, *opacity * eased],
                             uv,
-                            style: [radius * scale, 2.0, 0.0, 0.0],
+                            style: [radius * scale, 2.0, *angle, *dissolve],
                             uv_clip: FULL_UV_CLIP,
                         });
                     }
@@ -1250,6 +1298,65 @@ impl Renderer {
                             uv_clip: FULL_UV_CLIP,
                         });
                     }
+                }
+                Element::SoftArtwork {
+                    bounds,
+                    fallback,
+                    opacity,
+                } => {
+                    let ready = self.thumbs.uv_cover(SOFT_ARTWORK, *bounds);
+                    let fade = if ready.is_some() {
+                        self.artwork_fade()
+                    } else {
+                        0.0
+                    };
+                    let thumb = fallback
+                        .filter(|_| fade < 1.0)
+                        .and_then(|id| self.thumbs.uv_cover(id, *bounds));
+                    if thumb.is_none() && fade < 1.0 {
+                        self.quads.push(Quad {
+                            bounds: bounds.physical(scale),
+                            color: crate::color(0x181C26, *opacity),
+                            uv: FULL_UV_CLIP,
+                            style: [0.0; 4],
+                            uv_clip: FULL_UV_CLIP,
+                        });
+                    }
+                    for (uv, alpha, blur) in [(thumb, 1.0, 0.13), (ready, fade, 0.0)] {
+                        if let Some(uv) = uv {
+                            self.quads.push(Quad {
+                                bounds: bounds.physical(scale),
+                                color: [1.0, 1.0, 1.0, *opacity * alpha],
+                                uv,
+                                style: [0.0, 3.0, uv[2].min(uv[3]) * blur, 0.0],
+                                uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
+                            });
+                        }
+                    }
+                }
+                Element::Bar {
+                    from,
+                    to,
+                    thickness,
+                    ink,
+                } => {
+                    let half = (thickness * scale * 0.5).max(0.5);
+                    let [ax, ay, bx, by] =
+                        [from[0], from[1], to[0], to[1]].map(|value| value * scale);
+                    let left = ax.min(bx) - half - 1.0;
+                    let top = ay.min(by) - half - 1.0;
+                    self.quads.push(Quad {
+                        bounds: [
+                            left,
+                            top,
+                            ax.max(bx) + half + 1.0 - left,
+                            ay.max(by) + half + 1.0 - top,
+                        ],
+                        color: *ink,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        style: [half, 11.0, 0.0, 0.0],
+                        uv_clip: [ax - left, ay - top, bx - left, by - top],
+                    });
                 }
                 Element::WavyBar { bounds, phase, ink } => self.quads.push(Quad {
                     bounds: bounds.physical(scale),
