@@ -395,9 +395,6 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
     let glyph_size = vec2<f32>(textureDimensions(glyphs));
     let uv_scale = vec2<f32>(4096.0) / glyph_size;
     let glyph_uv = v.uv * uv_scale;
-    let mask = textureSampleLevel(glyphs, linear, glyph_uv, 0.0).r;
-    let photo = textureSampleLevel(artwork, linear, v.uv, 0.0);
-    let thumb = textureSampleLevel(thumbs, linear, v.uv, 0.0);
     var rgb = v.color.rgb;
     var alpha = v.color.a * coverage;
     if (kind == 1u) {
@@ -426,13 +423,14 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
             }
             alpha = v.color.a * clamp(acc / max(wsum, 1e-5), 0.0, 1.0);
         } else {
-            alpha = v.color.a * mask;
+            alpha = v.color.a * textureSampleLevel(glyphs, linear, glyph_uv, 0.0).r;
         }
     } else if (kind == 2u) {
+        let photo = textureSampleLevel(artwork, linear, v.uv, 0.0);
         rgb = photo.rgb;
         alpha = photo.a * coverage * v.color.a * picture_fade(v);
     } else if (kind == 3u) {
-        var t = thumb;
+        var t: vec4<f32>;
         if (v.style.z > 0.0) {
             // Gaussian blur in atlas UV space, clamped to this thumbnail's cell.
             let sigma = v.style.z;
@@ -450,12 +448,14 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
                 }
             }
             t = acc / wsum;
+        } else {
+            t = textureSampleLevel(thumbs, linear, v.uv, 0.0);
         }
         rgb = t.rgb;
         alpha = t.a * coverage * v.color.a * picture_fade(v);
     } else if (kind == 4u) {
         let cutoff = v.style.z * v.size.x;
-        alpha = v.color.a * mask * (1.0 - smoothstep(cutoff - 0.8, cutoff + 0.8, v.local.x));
+        alpha = v.color.a * textureSampleLevel(glyphs, linear, glyph_uv, 0.0).r * (1.0 - smoothstep(cutoff - 0.8, cutoff + 0.8, v.local.x));
     } else if (kind == 5u) {
         let thick = max(v.style.z, 1.0);
         let ring = (1.0 - smoothstep(-0.75, 0.75, edge)) * smoothstep(-thick - 0.75, -thick + 0.75, edge);

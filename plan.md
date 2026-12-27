@@ -25,7 +25,7 @@ Este archivo es la bitácora de trabajo. Leer primero el apartado de relevo y el
 - [x] 1.3 Evaluar regiones sucias en composición final con progreso animado. Conservar solo si compensa la memoria y el tiempo de copia.
 - [ ] 2.1 Medir cuánto queda de blur y composición al cambiar realmente el fondo. Evaluar recortes con margen conservador.
 - [x] 2.2 Evaluar interior plano y AA. Mantener todas las muestras donde cambien el resultado.
-- [ ] 2.3 Evaluar el muestreo en scene.wgsl, las letras desenfocadas, el trabajo redundante y los pases que puedan eliminarse.
+- [x] 2.3 Evaluar el muestreo en scene.wgsl, las letras desenfocadas, el trabajo redundante y los pases que puedan eliminarse.
 - [ ] 3.1 Medir memoria útil, eliminar destinos innecesarios y comparar máximos por escena.
 - [ ] 3.2 Evaluar atlas físicos de hasta 2048 por página, crecimiento bajo demanda, reutilización e invalidación.
 - [ ] 4.1 Negociar límites reales y rutas de respaldo. Verificar compilación GL en Windows, selección automática y software.
@@ -146,3 +146,5 @@ Intel UHD DX12, 1280 × 820, DPI 1, BGRA8 sRGB, 52,083332 ns por tick. Base de 2
 - Primer ensayo de damage rechazado. Error máximo 53 en 929 píxeles por clasificar el vidrio según el recorte sucio. Se corrigió usando siempre el área original del panel para elegir el pipeline. Validar damage2 antes de continuar.
 - c834bed, corrida damage2. 110 imágenes idénticas. Home 164,53 µs, Song 160,10, Lyrics 160,83 y Settings 165,21. Cinco draws en régimen estable. 30,285 MiB con composición persistente, 4,004 MiB más que la base. Tests correctos y dos fallos ya conocidos de Clippy.
 - Fase 2. Se descartó sustituir las muestras por cobertura SDF sola. Home-0 de la corrida analytic se desvía hasta 115/255 en verde. Se conserva AA completo. El ensayo lens evitó calcular normales fuera de bisel y borde manteniendo la magnificación y los tres canales. Con fondo cambiante bajó de 1865,88 a 1805,26 µs, con 110 PNG idénticos. Validación del commit en lens-final.
+- bd60abe, corrida lens-final. Fondo cambiante 1797,50 µs. 110 PNG idénticos y tests aprobados. Clippy sigue fallando en los dos sitios iniciales.
+- 2.3 Las letras ya se reutilizan en la composición fuera del daño, con 11,15 µs para actualizar la región de progreso en Lyrics. Se conserva el kernel original al desplazar las líneas. En el ensayo sample se condicionaron las lecturas de texturas al tipo de quad. El pase base del fondo cambiante bajó de 627,71 a 573,18 µs sin diferencias en 110 PNG. Validar la combinación con la mejora de normales en sample-final.
