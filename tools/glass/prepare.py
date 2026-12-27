@@ -1,4 +1,5 @@
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -10,6 +11,12 @@ for folder in ["apps", "crates", "vendor"]:
 for file in ["Cargo.lock", "Cargo.toml"]:
     shutil.copy2(root / file, lab / file)
 src = lab / "crates/yt-reflect-ui/src"
+original = "original" in sys.argv
+if original:
+    for path in (root / "crates/yt-reflect-ui/src").iterdir():
+        if path.suffix in (".rs", ".wgsl"):
+            obj = "21d6c68:" + path.relative_to(root).as_posix()
+            (src / path.name).write_bytes(subprocess.check_output(["git", "show", obj], cwd=root))
 gpu = src / "gpu.rs"
 code = gpu.read_text("utf8")
 
@@ -18,13 +25,19 @@ def inject(before, after):
     assert before in code, before
     code = code.replace(before, after)
 
-inject("for adapter in adapters {", """for adapter in adapters {
+if original:
+    inject("force_fallback_adapter: false", 'force_fallback_adapter: std::env::var_os("GLASS_TEST_CPU").is_some()')
+else:
+    inject("for adapter in adapters {", """for adapter in adapters {
         eprintln!("candidate {:?}", adapter.get_info());
         if std::env::var_os("GLASS_TEST_CPU").is_some() && adapter.get_info().device_type != wgpu::DeviceType::Cpu {
             continue;
         }""")
 inject("let scene_layout = device.create_bind_group_layout", """eprintln!("device {:?}",device.adapter_info());
         let scene_layout = device.create_bind_group_layout""")
+
+if "limit2048" in sys.argv:
+    inject("required_limits: limits,", "required_limits: wgpu::Limits { max_texture_dimension_2d: 2048, ..limits },")
 
 if "idle" in sys.argv:
     inject("pass.draw(", 'eprintln!("draw"); pass.draw(')
@@ -70,10 +83,11 @@ inject("self.window.pre_present_notify();\n        surface.present();", "")
 inject('label: Some("YT-Reflect surface"),', '''label: Some("YT-Reflect surface"),
 timestamp_writes: timestamp(target),''')
 inject("pass.draw(", "DRAWS.set(DRAWS.get()+1); pass.draw(")
-inject("render.copy_texture_to_texture(", """let pair = timestamp(&surface_view);
+if not original:
+    inject("render.copy_texture_to_texture(", """let pair = timestamp(&surface_view);
                 if let Some(p) = &pair {render.write_timestamp(p.query_set,p.beginning_of_pass_write_index.unwrap());}
                 render.copy_texture_to_texture(""")
-inject("extent(width, height),\n                );", """extent(width, height),
+    inject("extent(width, height),\n                );", """extent(width, height),
                 );
                 if let Some(p) = pair {render.write_timestamp(p.query_set,p.end_of_pass_write_index.unwrap());}""")
 inject("self.staging.finish();", """if let Some(q) = QUERY.get() {
@@ -88,7 +102,14 @@ inject("view_formats: &[],\n    })", """view_formats: &[],
     });
     register(&tex,label);
     tex""")
-gpu.write_text(code + Path(__file__).with_name("measure.rs").read_text("utf8"), "utf8")
+measure = Path(__file__).with_name("measure.rs").read_text("utf8")
+if original:
+    start = measure.index("    if let Some(scaled)")
+    stop = measure.index("    if let Some(f) = &r.wallpaper_filter")
+    measure = measure[:start] + """    textures.push(r.targets.glass_color.texture());
+    textures.extend(r.targets.blur[..3].iter().map(TextureView::texture));
+""" + measure[stop:]
+gpu.write_text(code + measure, "utf8")
 with (src / "lib.rs").open('a',encoding="utf8") as lib:
     lib.write("\npub use gpu::measure;\n")
 (src / "main.rs").write_text("fn main(){yt_reflect_ui::measure()}\n", "utf8")

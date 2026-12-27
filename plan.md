@@ -2,13 +2,13 @@
 
 Este archivo es la bitácora de trabajo. Leer primero el apartado de relevo y el TODO. Actualizar ambos al terminar cada lote y antes de interrumpir. Las casillas marcadas describen trabajo comprobado. Una alternativa estudiada y descartada debe quedar identificada como tal, con el motivo. Una prueba pendiente o fallida nunca cuenta como aprobada.
 
-## Relevo en curso
+## Relevo
 
 - Punto de partida del 27 de diciembre de 2026, rama `steady-streaming-and-player-layouts`, commit `21d6c68`. El único cambio inicial era la eliminación de `plan.md`. El usuario pidió expresamente crear aquí este plan nuevo.
 - Línea base completada y publicada al usuario antes de cambiar la producción. Consultar la bitácora para el estado actual.
-- Continuar desde la primera casilla pendiente. Revisar si hay un experimento en curso.
+- El último cambio de producción es 7b56e76. Los resultados verificados están al final. Las próximas investigaciones están separadas del trabajo completado. No volver a aplicar la caché, la paginación o la selección de adaptadores.
 - Entorno disponible. Windows, PowerShell, Rust y Cargo 1.98.1, edición 2024, winit 0.30, wgpu 29.0.4 según Cargo.lock, Python 3.14 con Pillow y NumPy. El sistema enumera Intel UHD Graphics 31.0.101.4146 y NVIDIA GeForce RTX 3050 6GB Laptop GPU 32.0.16.2147. Comprobar cuál elige wgpu en cada serie.
-- Al retomar, ejecutar `git status --short -uall`, `git log -8 --oneline` y leer el final de este archivo. Revisar cambios parciales antes de ejecutar generadores. Los resultados locales viven en `target` y pueden faltar en otra máquina. Conservar las referencias originales. Si faltan, regenerarlas desde el código de 21d6c68 en otro directorio usando los instrumentos actuales y repetir después en el mismo equipo, con las mismas fuentes, versión del controlador, adaptador y escala.
+- Al retomar, ejecutar `git status --short -uall`, `git log -12 --oneline` y leer el final de este archivo. Revisar cambios parciales antes de ejecutar generadores. Los resultados locales viven en `target` y pueden faltar en otra máquina. Conservar las referencias originales. Si faltan, usar `python tools/glass/prepare.py original` para regenerar las fuentes de 21d6c68 en la copia de laboratorio y repetir después en el mismo equipo, con las mismas fuentes, versión del controlador, adaptador y escala.
 - No usar git push. No consultar ni modificar bases de datos. No incluir emojis ni comentarios en el código. Mantener al margen cambios ajenos. Ninguna publicación externa. No cambiar características, disposición, audio, red, preferencias, interfaz de línea de comandos ni valores predeterminados. No añadir modos de baja calidad. Conservar el comportamiento de todos los ajustes, muelles, velocidad de reproducción visual, límites de FPS y efectos ópticos.
 
 ## TODO verificable
@@ -29,9 +29,9 @@ Este archivo es la bitácora de trabajo. Leer primero el apartado de relevo y el
 - [x] 3.1 Medir memoria útil, eliminar destinos innecesarios y comparar máximos por escena.
 - [x] 3.2 Evaluar atlas físicos de hasta 2048 por página, crecimiento bajo demanda, reutilización e invalidación.
 - [x] 4.1 Negociar límites reales y rutas de respaldo. Verificar compilación GL en Windows, selección automática y software.
-- [ ] 4.2 Probar los adaptadores disponibles, los ajustes extremos y la recuperación de superficie.
-- [ ] 5.1 Verificar todos los cambios por separado, registrar commits y evidencia. Resolver o aislar fallos preexistentes de Clippy sin modificar funciones de producto.
-- [ ] 5.2 Entregar comparación por escena, desviación máxima por canal, cobertura, memoria, equipo y brechas.
+- [x] 4.2 Pruebas de DX12, Vulkan, GL, WARP, escalas 50, 75 y 100, AA Off, X4 y X16, pérdida simulada de superficie y restauración. Los límites de cobertura se detallan al final.
+- [x] 5.1 Verificar todos los cambios por separado, registrar commits y evidencia. Resolver o aislar fallos preexistentes de Clippy sin modificar funciones de producto.
+- [x] 5.2 Entregar comparación por escena, desviación máxima por canal, cobertura, memoria, equipo y brechas.
 
 ## Fase 0 | Línea base y protocolo
 
@@ -123,6 +123,7 @@ python tools/glass/prepare.py
 cargo rustc --manifest-path target/glass-lab/Cargo.toml --target-dir target --bin yt-reflect-ui -p yt-reflect-ui -- -C link-arg=/STACK:16777216
 python tools/glass/run.py candidato
 python tools/glass/report.py target/glass/base target/glass/candidato
+python tools/glass/compare.py base candidato
 ```
 
 El instrumento usa el perfil dev y 16 MiB de pila para el ejecutable de medición. Se usa el mismo perfil en ambas series. Tiempo de GPU desde el primer inicio al último fin de pase. Datos crudos en frames.csv, inventario y adaptador en resources.log. Si falta TIMESTAMP_QUERY se registra tiempo CPU hasta la espera del dispositivo. La copia de capturas ocurre fuera de las consultas. Cada serie principal tiene 10 frames de calentamiento y 35 medidos. Cada PNG conserva el primer y el último estado en archivos separados.
@@ -160,3 +161,32 @@ Intel UHD DX12, 1280 × 820, DPI 1, BGRA8 sRGB, 52,083332 ns por tick. Base de 2
 - 5.1 Saneamiento de Clippy aislado. Además de las dos firmas de ui.rs, al ejecutar Clippy solo en desktop se detectaron un identificador entero de recurso Win32 y una inicialización de datos de prueba. Agrupar las coordenadas mantiene todos los valores. Se conserva el identificador Win32 1 mediante without_provenance, ya que dangling de u16 produciría una dirección diferente. El único cambio en wallpaper.rs es del test. Ver corrida lint.
 - b005e7c, corrida lint. Clippy limpio. Una ejecución de seeking_reports_the_target_immediately_and_never_steps_back falló en recovery.rs:174 con 40468271800 → 40000000000. La suite completa pasó al repetirla sin cambios de audio. Ver target/lint-retry-tests.log.
 - Ensayo blit. Usar COPY_DST en todas las GPU elevó la mediana en Intel UHD, de 157,29 a 165,52 µs en Home. Descartado en hardware. En WARP el último frame de Home de la prueba rápida pasó de 21,46 a 1,10 ms con la copia y 10 capturas dentro de tolerancia. Se restringe a adaptadores de tipo CPU que admitan COPY_DST. El instrumento mide la copia entre marcas de tiempo del encoder o recurre a la CPU si faltan. Ninguna consulta se pide en producción. Ver corrida final y warp-final.
+
+## Cierre y resultados reproducibles
+
+7b56e76 pasó 63 pruebas con 5 ignoradas y Clippy estricto. El aviso de incompatibilidad futura de proc-macro-error2 procede de Cargo. La copia de laboratorio con pérdida simulada devolvió SurfaceLost una vez, recreó el dispositivo y presentó de nuevo. Después de minimizar y restaurar se observó una tercera inicialización y presentación en WARP. Ver `target/restore.log`. También se comprobó el límite solicitado de 2048 mediante la copia de laboratorio con `python tools/glass/prepare.py limit2048`. Las 10 capturas rápidas se compararon con el original y dieron un máximo de 1/255.
+
+### Reproducción y evidencias
+
+- En una copia nueva, primero ejecutar `python tools/glass/prepare.py original`, la orden cargo rustc de la sección de reproducción y `python tools/glass/run.py base`. Esto usa git show sobre 21d6c68 para obtener los archivos de la UI en la copia, manteniendo el manifiesto con GL disponible. Repetir con `python tools/glass/prepare.py`, la misma compilación y `python tools/glass/run.py final`. Usar nombres distintos si existen las carpetas. El instrumento original de 6ea3975 sigue disponible en el historial.
+- En ambos casos se ejecuta el binario de laboratorio, sin pasar argumentos a la aplicación instalada. Para la serie WARP usar en una sesión separada de PowerShell `$env:WGPU_BACKEND='dx12'` y `$env:GLASS_TEST_CPU='1'`. Para GL o Vulkan usar solo el backend respectivo. Omitir GLASS_QUICK para la serie completa. No mezclar un ejecutable de laboratorio original con las capturas finales.
+- `python tools/glass/report.py target/glass/base target/glass/final` verifica el conjunto completo y termina con error si hay píxeles fuera de tolerancia. `python tools/glass/compare.py base final` genera el [visor Intel](target/glass/index.html) y [CSV de diferencias](target/glass/comparison.csv). `python tools/glass/compare.py warp-reference warp-repeat` genera el [visor WARP](target/glass/warp-repeat-index.html). Conservar las carpetas contiguas de PNG. Los archivos de target son locales y se pierden con cargo clean.
+- La tabla toma los registros base y final para la Intel. Para WARP toma warp-reference y warp-repeat, la repetición sin compilación simultánea. Descartar los tiempos de warp-base y warp-final para comparar rendimiento porque coincidieron con otras tareas intensivas. El total incluye el trabajo gráfico entre inicio y fin de pases y la copia final si corresponde. No representa la latencia de la aplicación, la espera de vertical ni la decodificación.
+- Se compararon 110 PNG por serie completa en cada adaptador, desde el mismo controlador y con orden idéntico. Máximo RGBA de 1, 1, 1, 0. Cero píxeles sobre el umbral. El primer y último frame de cada caso se capturaron por separado. El cronómetro simula de 13,000 a 13,733 s, sin salto de línea activa durante el periodo medido. Las fases de onda y vinilo avanzan de forma determinista. Los nueve layouts tienen cobertura en Song y Lyrics. Video aplica el layout clásico por diseño. No se midió una transición continua de todas las rutas ni contenido WebView.
+
+| Escena | Intel DX12 ms antes → después | Factor | WARP ms antes → después | Factor | Texturas MiB antes → después |
+|---|---:|---:|---:|---:|---:|
+| Home | 1,035 → 0,161 | 6,41× | 64,775 → 0,957 | 67,68× | 26,28 → 24,41 |
+| Now Playing | 1,114 → 0,154 | 7,25× | 72,468 → 0,791 | 91,62× | 26,28 → 22,28 |
+| Letras | 2,097 → 0,151 | 13,88× | 87,902 → 0,829 | 106,01× | 26,28 → 22,28 |
+| Settings | 1,036 → 0,160 | 6,47× | 62,744 → 1,037 | 60,49× | 26,28 → 24,54 |
+| Fondo cambiante | 1,856 → 1,802 | 1,03× | 126,201 → 126,682 | 1,00× | 29,28 → 23,53 |
+
+Los draws iniciales por escena principal eran 24, 23, 12 y 26. En régimen estable quedan 5 en Intel y 4 más una copia en WARP. El fondo cambiante conserva 26. El p95 final de Intel fue 0,187, 0,166, 0,172, 0,173 y 1,853 ms respectivamente. El inventario incluye el máximo entre las dos capturas de cada caso, sin sumar dos veces los niveles de blur compartidos. El informe del asignador al final de la serie Intel pasó de 39 387 136 a 33 292 288 bytes asignados y de 75 628 544 a 83 886 080 reservados. La reserva aumentó y no se atribuye a VRAM residente. WARP emplea memoria del sistema.
+
+### Pendientes reales para otra sesión
+
+- [ ] Reducir más la memoria. No se logró el 50 %. Investigar la residencia de miniaturas fuera de pantalla y medir también CPU, RAM, latencia de scroll y fallos de caché antes de aceptar un intercambio. Revisar la reserva por bloques de wgpu. No asumir que una reducción lógica baja la reserva.
+- [ ] Mejorar el coste cuando cambia toda la base. El caso de fondo alternante invalida la caché por diseño. En WARP el pase de base consume 59,6 ms de 126,7 ms. Medir el ritmo real con un vídeo local autorizado y escenas con desplazamiento de letras, animación de navegación y hover continuo.
+- [ ] Comprobar hardware antiguo físico, OpenGL ES nativo y llvmpipe en otro equipo. OpenGL 4.6 de Windows no acredita GLES nativo. La prueba de límites fue a 1280 × 820. No se implementó división en baldosas para superficies o imágenes individuales mayores que el límite del dispositivo. Probar también agotamiento de páginas de glifos en una sola composición y alta densidad de pantalla.
+- [ ] Si vuelve a fallar la prueba de seek, conservar el log y tratarlo en una tarea de audio autorizada por separado. No se cambió el motor de audio.
