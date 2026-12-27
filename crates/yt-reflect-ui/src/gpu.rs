@@ -427,12 +427,32 @@ impl Composition {
     }
 }
 
+struct ScaledGlass {
+    color: TextureView,
+    composite: BindGroup,
+}
+
+impl ScaledGlass {
+    fn new(assets: &TargetAssets<'_>, [width, height]: [u32; 2]) -> Self {
+        let color = texture(
+            assets.device,
+            "Liquid Glass",
+            width,
+            height,
+            SCENE,
+            TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&Default::default());
+        let composite = assets.glass_group(&color, &assets.empty.create_view(&Default::default()));
+        Self { color, composite }
+    }
+}
+
 struct Targets {
     composition: Option<Composition>,
     cache: FrameCache,
     scene: TextureView,
-    glass_color: TextureView,
-    glass_composite_group: BindGroup,
+    scaled: Option<ScaledGlass>,
     glass_size: [u32; 2],
     blur: [TextureView; BLUR_STAGES],
     blur_groups: [BindGroup; BLUR_STAGES],
@@ -1187,6 +1207,18 @@ impl Renderer {
             b: f64::from(scene.background[2]),
             a: 1.0,
         };
+        let is_small_glass =
+            |w: u32, h: u32| -> bool { self.glass_scale >= 100 || (w as u64 * h as u64) <= 20_000 };
+        let has_scaled_glass = clips
+            .iter()
+            .flatten()
+            .any(|&[_, _, w, h]| !is_small_glass(w, h));
+        if !has_scaled_glass {
+            self.targets.scaled = None;
+            self.targets.cache.scaled.clear();
+        } else if self.targets.scaled.is_none() {
+            self.targets.scaled = Some(ScaledGlass::new(&self.assets(), self.targets.glass_size));
+        }
         let cache = &mut self.targets.cache;
         let base_changed = cache.update_base(scene.background, &self.quads[..base_end as usize]);
         if base_changed {
@@ -1216,25 +1248,17 @@ impl Renderer {
                 );
             }
         }
-        let is_small_glass =
-            |w: u32, h: u32| -> bool { self.glass_scale >= 100 || (w as u64 * h as u64) <= 20_000 };
-        let has_scaled_glass = clips
-            .iter()
-            .flatten()
-            .any(|&[_, _, w, h]| !is_small_glass(w, h));
         let materials =
             &self.optics_upload[stride..stride * (1 + scene.glass.len().min(MAX_GLASS))];
-        if has_scaled_glass && (cache.scaled != materials || cache.scaled_clips != clips) {
+        if let Some(scaled) = &self.targets.scaled
+            && (cache.scaled != materials || cache.scaled_clips != clips)
+        {
             cache.scaled_clips.clear();
             cache.scaled_clips.extend_from_slice(&clips);
             cache.scaled.clear();
             cache.scaled.extend_from_slice(materials);
             let [glass_w, glass_h] = self.targets.glass_size;
-            let mut pass = pass_with_clear(
-                &mut render,
-                &self.targets.glass_color,
-                wgpu::Color::TRANSPARENT,
-            );
+            let mut pass = pass_with_clear(&mut render, &scaled.color, wgpu::Color::TRANSPARENT);
             pass.set_pipeline(&self.glass_pipeline);
             for (i, clip) in clips.iter().enumerate() {
                 if let Some([x, y, w, h]) = *clip
@@ -1327,7 +1351,12 @@ impl Renderer {
                             pass.set_pipeline(&self.glass_composite);
                             pass.set_bind_group(
                                 0,
-                                &self.targets.glass_composite_group,
+                                &self
+                                    .targets
+                                    .scaled
+                                    .as_ref()
+                                    .expect("scaled glass target")
+                                    .composite,
                                 &[self.optics_stride * (i as u32 + 1)],
                             );
                         }
@@ -1915,7 +1944,6 @@ impl Targets {
             .create_view(&Default::default())
         };
         let scene = view("Backdrop scene", w, h, 1);
-        let glass_color = view("Liquid Glass", glass_w, glass_h, 1);
         let half = view("Kawase half", glass_w, glass_h, 2);
         let quarter = view("Kawase quarter", glass_w, glass_h, 4);
         let eighth = view("Kawase eighth", glass_w, glass_h, 8);
@@ -1931,13 +1959,11 @@ impl Targets {
         let glass_group = assets.glass_group(&blur[4], &scene);
         let scene_group = assets.scene_group(&empty_view);
         let present_group = assets.scene_group(&scene);
-        let glass_composite_group = assets.glass_group(&glass_color, &empty_view);
         Self {
             composition: None,
             cache: FrameCache::default(),
             scene,
-            glass_color,
-            glass_composite_group,
+            scaled: None,
             glass_size: [glass_w, glass_h],
             blur,
             blur_groups,

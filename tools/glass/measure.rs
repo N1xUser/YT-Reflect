@@ -82,8 +82,10 @@ fn memory(r: &Renderer, name: &str) -> u64 {
         &r.logo,
         &r.empty,
         r.targets.scene.texture(),
-        r.targets.glass_color.texture(),
     ];
+    if let Some(scaled) = &r.targets.scaled {
+        textures.push(scaled.color.texture());
+    }
     textures.extend(r.targets.blur[..3].iter().map(TextureView::texture));
     if let Some(frame) = &r.targets.composition {
         textures.push(frame.view.texture());
