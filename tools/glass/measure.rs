@@ -1,0 +1,409 @@
+use std::{
+    cell::{Cell, RefCell},
+    hash::{Hash, Hasher},
+    sync::OnceLock,
+};
+static QUERY: OnceLock<wgpu::QuerySet> = OnceLock::new();
+static READ: OnceLock<Buffer> = OnceLock::new();
+static RESOLVE: OnceLock<Buffer> = OnceLock::new();
+static OUTPUT: OnceLock<Texture> = OnceLock::new();
+thread_local! {
+static DRAWS:Cell<u32>=const{Cell::new(0)};
+static PASSES:RefCell<Vec<String>>=RefCell::default();
+static NAMES:RefCell<HashMap<u64,String>>=RefCell::default();
+}
+fn key(t: &Texture) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
+}
+fn register(t: &Texture, label: &str) {
+    NAMES.with_borrow_mut(|map| map.insert(key(t), label.to_string()));
+}
+fn timestamp(target: &TextureView) -> Option<wgpu::RenderPassTimestampWrites<'static>> {
+    let label = NAMES.with_borrow(|map| map[&key(target.texture())].clone());
+    let i = PASSES.with_borrow_mut(|p| {
+        p.push(label);
+        2 * p.len() as u32 - 2
+    });
+    QUERY.get().map(|q| wgpu::RenderPassTimestampWrites {
+        query_set: q,
+        beginning_of_pass_write_index: Some(i),
+        end_of_pass_write_index: Some(i + 1),
+    })
+}
+fn readback(device: &Device, b: &Buffer) -> Vec<u8> {
+    b.slice(..)
+        .map_async(wgpu::MapMode::Read, |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let data = b.slice(..).get_mapped_range().to_vec();
+    b.unmap();
+    data
+}
+fn capture(r: &Renderer, path: &str) {
+    let t = OUTPUT.get().unwrap();
+    let b = buffer(
+        &r.device,
+        "png",
+        (t.width() * t.height() * 4) as u64,
+        BufferUsages::MAP_READ,
+    );
+    let mut enc = r.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        t.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &b,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(t.width() * 4),
+                rows_per_image: None,
+            },
+        },
+        t.size(),
+    );
+    r.queue.submit([enc.finish()]);
+    let mut bytes = readback(&r.device, &b);
+    if matches!(
+        t.format(),
+        TextureFormat::Bgra8UnormSrgb | TextureFormat::Bgra8Unorm
+    ) {
+        for px in bytes.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+    }
+    std::fs::write(format!("{path}.raw"), bytes).unwrap();
+}
+fn memory(r: &Renderer, name: &str) -> u64 {
+    let mut textures = vec![
+        &r.glyphs,
+        &r.artwork,
+        &r.wallpaper,
+        &r.thumbs.texture,
+        &r.logo,
+        &r.empty,
+        r.targets.scene.texture(),
+        r.targets.glass_color.texture(),
+    ];
+    textures.extend(r.targets.blur[..3].iter().map(TextureView::texture));
+    if let Some(f) = &r.wallpaper_filter {
+        textures.extend(f.views.iter().map(TextureView::texture));
+    }
+    textures
+        .iter()
+        .map(|t| {
+            let bytes = t.width() as u64
+                * t.height() as u64
+                * if t.format() == TextureFormat::R8Unorm {
+                    1
+                } else {
+                    4
+                };
+            eprintln!(
+                "texture,{name},{},{},{},{bytes}",
+                NAMES.with_borrow(|m| m[&key(t)].clone()),
+                t.width(),
+                t.height()
+            );
+            bytes
+        })
+        .sum()
+}
+fn art(n: u32, size: u32) -> ArtworkPixels {
+    ArtworkPixels {
+        rgba: image::RgbaImage::from_fn(size, size, |x, y| {
+            image::Rgba([
+                ((x + n * 9) ^ y) as u8,
+                (y + n * 41) as u8,
+                ((x + y) / 3 + n * 17) as u8,
+                255,
+            ])
+        }),
+    }
+}
+#[allow(deprecated)]
+pub fn measure() {
+    use crate::{PlayerLayout, SettingsTab, ui::*};
+    let out = std::env::args().nth(1).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let event_loop = winit::event_loop::EventLoop::new().unwrap();
+    let w = Arc::new(
+        event_loop
+            .create_window(
+                Window::default_attributes()
+                    .with_visible(false)
+                    .with_inner_size(winit::dpi::PhysicalSize::new(1280, 820)),
+            )
+            .unwrap(),
+    );
+    let mut target = GraphicsInstance::default().capture(&w).unwrap();
+    target.size = winit::dpi::PhysicalSize::new(1280, 820);
+    let mut r = Renderer::new(w, target).unwrap();
+    let device = &r.device;
+    if device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        QUERY
+            .set(device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: None,
+                ty: wgpu::QueryType::Timestamp,
+                count: 64,
+            }))
+            .unwrap();
+        READ.set(buffer(device, "read", 512, BufferUsages::MAP_READ))
+            .unwrap();
+        RESOLVE
+            .set(buffer(
+                device,
+                "resolve",
+                512,
+                BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
+            ))
+            .unwrap();
+    }
+    OUTPUT
+        .set(texture(
+            device,
+            "Final",
+            1280,
+            820,
+            r.config.format,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .unwrap();
+    eprintln!(
+        "scale={} period={}",
+        r.scale_factor(),
+        r.queue.get_timestamp_period()
+    );
+    let mut tracks = vec![];
+    let mut cards = vec![];
+    for i in 1..=40 {
+        let id = TextureId(i);
+        r.upload_image(id, &art(i as u32, 254));
+        let title = format!("Costa del sur {i}");
+        tracks.push(UiTrack {
+            id: i.to_string(),
+            title: title.clone(),
+            artist: "Luz".into(),
+            image: Some(id),
+            duration_text: "03:20".into(),
+            ..Default::default()
+        });
+        cards.push(UiCard {
+            id: i.to_string(),
+            title,
+            subtitle: "Luz".into(),
+            image: Some(id),
+            ..Default::default()
+        });
+    }
+    r.artwork(Some(&art(3, 768)));
+    r.artwork_fade_start = None;
+    let shelves: Vec<_> = cards
+        .chunks(8)
+        .enumerate()
+        .map(|(i, c)| UiShelf {
+            title: format!("Selección {i}"),
+            cards: c.to_vec(),
+            ..Default::default()
+        })
+        .collect();
+    let artist = UiArtistDetail {
+        name: "Luz".into(),
+        top_songs: tracks.clone(),
+        hero_image: Some(TextureId(2)),
+        sections: shelves.clone(),
+        ..Default::default()
+    };
+    let collection = UiCollectionDetail {
+        title: "Mar".into(),
+        image: Some(TextureId(4)),
+        tracks: tracks.clone(),
+        ..Default::default()
+    };
+    let browse = UiBrowsePage {
+        title: "Costa".into(),
+        shelves: shelves.clone(),
+        tracks: tracks.clone(),
+        ..Default::default()
+    };
+    let lyrics: Vec<_> = (0..30)
+        .map(|i| UiLyricLine {
+            text: format!("Línea {i} de prueba para el desenfoque"),
+            at_ms: Some(i * 4000),
+            ..Default::default()
+        })
+        .collect();
+    let levels: Vec<_> = (0..48).map(|i| i as f32 / 48.).collect();
+    let pages = [UiSearchPage {
+        tracks: tracks.clone(),
+        cards: cards.clone(),
+    }];
+    let base = UiViewState {
+        home_shelves: &shelves,
+        speed_dial: &tracks[..6],
+        radio_cards: &cards,
+        explore_shelves: &shelves,
+        library_tracks: tracks.clone(),
+        library_artists: &cards,
+        library_albums: &cards,
+        search_query: "Costa".into(),
+        search_pages: &pages,
+        artist: Some(&artist),
+        collection: Some(&collection),
+        browse: Some(&browse),
+        liked_tracks: &tracks,
+        recently_played_tracks: &tracks,
+        queue: tracks.clone(),
+        lyrics: &lyrics,
+        dock_opacity: 1.,
+        levels: &levels,
+        next_track: Some(tracks[1].clone()),
+        playback: UiPlayback {
+            id: "1".into(),
+            has_track: true,
+            playing: true,
+            title: tracks[0].title.clone(),
+            artist: "Luz".into(),
+            duration_ns: 200_000_000_000,
+            image: Some(TextureId(1)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut cases = vec![];
+    for tab in NavTab::ALL {
+        cases.push((
+            format!("{tab:?}"),
+            UiViewState {
+                route: Route::Tab(tab),
+                active_tab: tab,
+                ..base.clone()
+            },
+        ));
+    }
+    for route in [Route::Artist, Route::Album, Route::Playlist, Route::Browse] {
+        cases.push((
+            format!("{route:?}"),
+            UiViewState {
+                route,
+                ..base.clone()
+            },
+        ));
+    }
+    use LibraryFilter::*;
+    for f in [
+        All,
+        RecentlyPlayed,
+        Artists,
+        Albums,
+        LikedSongs,
+        Downloaded,
+        Stats,
+        Playlists,
+    ] {
+        cases.push((
+            format!("Library-{f:?}"),
+            UiViewState {
+                route: Route::LibrarySection(f),
+                library_filter: f,
+                ..base.clone()
+            },
+        ));
+    }
+    for tab in SettingsTab::ALL {
+        cases.push((
+            format!("Settings-{tab:?}"),
+            UiViewState {
+                route: Route::Settings,
+                settings_tab: tab,
+                ..base.clone()
+            },
+        ));
+    }
+    for layout in PlayerLayout::ALL {
+        for mode in [
+            NowPlayingMode::Song,
+            NowPlayingMode::Lyrics,
+            NowPlayingMode::Video,
+        ] {
+            let mut s = base.clone();
+            s.route = Route::NowPlaying;
+            s.playback.mode = mode;
+            s.player_config.set_layout(layout);
+            s.player_config.video_enabled = true;
+            cases.push((format!("{mode:?}-{layout:?}"), s));
+        }
+    }
+    for (scale, aa) in [
+        (100, crate::GlassAntialiasing::X16),
+        (50, crate::GlassAntialiasing::Off),
+        (75, crate::GlassAntialiasing::X4),
+    ] {
+        let mut s = base.clone();
+        s.glass_config.render_scale_percent = scale;
+        s.glass_config.antialiasing = aa;
+        s.has_custom_background = true;
+        s.background_config.mode = crate::AppBackgroundMode::CustomImage;
+        s.background_config.blur = 0.4;
+        cases.push((format!("Wallpaper-{scale}"), s));
+    }
+    let mut scene = Scene::default();
+    let mut hits = vec![];
+    let scale = r.scale_factor();
+    let walls = [art(2, 512), art(7, 512)];
+    println!("scene,frame,draws,bytes,us,passes");
+    for (name, mut s) in cases {
+        let timed = matches!(
+            name.as_str(),
+            "Home" | "Settings-LiquidGlass" | "Song-Squared" | "Lyrics-Squared" | "Wallpaper-75"
+        );
+        let count = if timed { 45 } else { 2 };
+        for i in 0..count {
+            if s.has_custom_background {
+                r.set_background_image(Some(&walls[i % 2]));
+            }
+            s.playback.position_ns = 13_000_000_000 + i as u64 * 16_666_667;
+            s.anim.wave_phase = i as f32 * 0.075;
+            s.anim.vinyl_angle = i as f32 * 0.7 / 60.;
+            crate::ui::compose_ui(&mut scene, &mut hits, 1280. / scale, 820. / scale, &s);
+            let start = std::time::Instant::now();
+            assert!(matches!(r.draw(&scene), DrawResult::Presented));
+            let (us, passes) = if let Some(read) = READ.get() {
+                let data = readback(&r.device, read);
+                let ticks: Vec<_> = data
+                    .chunks_exact(8)
+                    .map(|v| u64::from_ne_bytes(v.try_into().unwrap()))
+                    .collect();
+                let period = r.queue.get_timestamp_period() as f64 / 1000.;
+                PASSES.with_borrow(|p| {
+                    let details = p
+                        .iter()
+                        .enumerate()
+                        .map(|(n, l)| {
+                            format!(
+                                "{}={:.3}",
+                                l,
+                                (ticks[2 * n + 1] - ticks[2 * n]) as f64 * period
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    ((ticks[2 * p.len() - 1] - ticks[0]) as f64 * period, details)
+                })
+            } else {
+                r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                (start.elapsed().as_secs_f64() * 1e6, "cpu".into())
+            };
+            if i == 0 || i == count - 1 {
+                capture(&r, &format!("{out}/{name}-{i}.png"));
+            }
+            let bytes = if i == 0 { memory(&r, &name) } else { 0 };
+            println!("{name},{i},{},{bytes},{us:.3},{passes}", DRAWS.get());
+        }
+    }
+    if let Some(report) = r.device.generate_allocator_report() {
+        eprintln!(
+            "allocated={} reserved={}",
+            report.total_allocated_bytes, report.total_reserved_bytes
+        );
+    }
+}

@@ -1,158 +1,140 @@
-# Plan de Implementacion YT-Reflect 1.1.0
+# Operación Tostadora | Plan de ejecución y relevo
 
-Este documento detalla el plan tecnico completo para la version 1.1.0 de YT-Reflect, dividido en fases secuenciales verificables.
+Este archivo es la bitácora de trabajo. Leer primero el apartado de relevo y el TODO. Actualizar ambos al terminar cada lote y antes de interrumpir. Las casillas marcadas describen trabajo comprobado. Una alternativa estudiada y descartada debe quedar identificada como tal, con el motivo. Una prueba pendiente o fallida nunca cuenta como aprobada.
 
-## Resumen de Funcionalidades
+## Relevo en curso
 
-1. Curva de volumen perceptual (logaritmica en decibelios) para que cada cambio porcentual en el control de volumen sea claramente distinguible.
-2. Normalizacion de audio en tiempo real (activable y desactivable) basada en medicion de sonoridad K-weighted (ITU-R BS.1770) con objetivo -14 LUFS y limitador de pico verdadero.
-3. Motor de audio espacial Dolby Atmos integrado con JOCForge (`https://github.com/chyinan/JOCForge`), activable y desactivable sin cortes ni artefactos.
-4. Integracion con Discord:
-   - Discord Rich Presence nativo sobre IPC local (activable y desactivable) con estado "Listening", titulo, artista, portada y barra de progreso en tiempo real.
-   - Proteccion de audio en transmisiones de Discord (activable y desactivable): deteccion automatica de transmision / pantalla compartida activa en Discord para silenciar la musica durante la transmision y restaurarla al terminar, mas seleccion de dispositivo de salida de audio dedicado.
-5. Controles de reproduccion en segundo plano desde el icono de la bandeja del sistema (System Tray): Reproducir/Pausar, Siguiente cancion, Cancion anterior, Abrir y Salir, con estado dinamico del menu y tooltip con la pista actual.
-6. Empaquetado, documentacion en `README.md`, compilacion release, git push y despliegue de la version `1.1.0` en GitHub Releases para descarga directa.
+- Punto de partida del 27 de diciembre de 2026, rama `steady-streaming-and-player-layouts`, commit `21d6c68`. El único cambio inicial era la eliminación de `plan.md`. El usuario pidió expresamente crear aquí este plan nuevo.
+- Línea base completada y publicada al usuario antes de cambiar la producción. Consultar la bitácora para el estado actual.
+- Continuar desde la primera casilla pendiente. Revisar si hay un experimento en curso.
+- Entorno disponible. Windows, PowerShell, Rust y Cargo 1.98.1, edición 2024, winit 0.30, wgpu 29.0.4 según Cargo.lock, Python 3.14 con Pillow y NumPy. El sistema enumera Intel UHD Graphics 31.0.101.4146 y NVIDIA GeForce RTX 3050 6GB Laptop GPU 32.0.16.2147. Comprobar cuál elige wgpu en cada serie.
+- Al retomar, ejecutar `git status --short -uall`, `git log -8 --oneline` y leer el final de este archivo. Revisar cambios parciales antes de ejecutar generadores. Los resultados locales viven en `target` y pueden faltar en otra máquina. Conservar las referencias originales. Si faltan, regenerarlas desde el código de 21d6c68 en otro directorio usando los instrumentos actuales y repetir después en el mismo equipo, con las mismas fuentes, versión del controlador, adaptador y escala.
+- No usar git push. No consultar ni modificar bases de datos. No incluir emojis ni comentarios en el código. Mantener al margen cambios ajenos. Ninguna publicación externa. No cambiar características, disposición, audio, red, preferencias, interfaz de línea de comandos ni valores predeterminados. No añadir modos de baja calidad. Conservar el comportamiento de todos los ajustes, muelles, velocidad de reproducción visual, límites de FPS y efectos ópticos.
 
----
+## TODO verificable
 
-## Fase 1: Curva de Volumen Perceptual y Normalizacion de Audio (`crates/yt-reflect-audio`)
+- [x] 0.1 Inspeccionar el árbol de trabajo, Rust, adaptadores y versión efectiva de wgpu.
+- [x] 0.2 Leer gpu.rs, glass.wgsl, scene.wgsl, text.rs, bootstrap.rs, spring.rs y el ciclo de renderizado y eventos en main.rs.
+- [x] 0.3 Ejecutar tests y Clippy de origen. 60 pruebas aprobadas y 5 ignoradas. Clippy se detiene en dos funciones de ui.rs con 8 argumentos. Ver `target/glass-baseline-test.log` y `target/glass-baseline-clippy.log`.
+- [x] 0.4 Preparar y compilar la copia instrumentada de escritorio para reposo. El script inicial está en `tools/glass/prepare.py`.
+- [x] 0.5 Contar draws y presents en reposo visible, minimizado y oculto. Registrar duración y distinguir el arranque de cada intervalo.
+- [x] 0.6 Crear casos deterministas, instrumentar pases, guardar PNG, tiempos, recuentos y memoria.
+- [x] 0.7 Verificar la repetibilidad del original. Publicar tabla inicial antes de optimizar.
+- [x] 1.1 Comprobar las causas de redraw. Conservar Wait y los plazos útiles. Corregir solo despertares con evidencia.
+- [ ] 1.2 Medir caché de base, blur y vidrio escalado. Probar invalidaciones.
+- [ ] 1.3 Evaluar regiones sucias en composición final con progreso animado. Conservar solo si compensa la memoria y el tiempo de copia.
+- [ ] 2.1 Medir cuánto queda de blur y composición al cambiar realmente el fondo. Evaluar recortes con margen conservador.
+- [ ] 2.2 Evaluar interior plano y AA. Mantener todas las muestras donde cambien el resultado.
+- [ ] 2.3 Evaluar el muestreo en scene.wgsl, las letras desenfocadas, el trabajo redundante y los pases que puedan eliminarse.
+- [ ] 3.1 Medir memoria útil, eliminar destinos innecesarios y comparar máximos por escena.
+- [ ] 3.2 Evaluar atlas físicos de hasta 2048 por página, crecimiento bajo demanda, reutilización e invalidación.
+- [ ] 4.1 Negociar límites reales y rutas de respaldo. Verificar compilación GL en Windows, selección automática y software.
+- [ ] 4.2 Probar los adaptadores disponibles, los ajustes extremos y la recuperación de superficie.
+- [ ] 5.1 Verificar todos los cambios por separado, registrar commits y evidencia. Resolver o aislar fallos preexistentes de Clippy sin modificar funciones de producto.
+- [ ] 5.2 Entregar comparación por escena, desviación máxima por canal, cobertura, memoria, equipo y brechas.
 
-### 1.1 Curva de Volumen Perceptual
-- Archivo: `crates/yt-reflect-audio/src/lib.rs`
-- Problema actual: El valor de volumen (`0.0..=1.0`) se multiplica linealmente sobre las muestras PCM. En percepcion auditiva humana, `0.5` lineal equivale solo a `-6 dB`, haciendo que el rango de 40% a 100% suene casi igual y concentrando todo el rango suave por debajo del 15%.
-- Solucion:
-  - Implementar funcion publica `perceptual_volume_gain(slider: f32) -> f32`:
-    - `slider <= 0.0` -> `0.0`
-    - `slider >= 1.0` -> `1.0`
-    - Rango dinamico de `-40 dB` a `0 dB`: `10_f32.powf(((slider - 1.0) * 40.0) / 20.0)`
-    - Rampa suave lineal en el tramo `0.0..0.05` para llegar exactamente a silencio sin saltos bruscos.
-  - Aplicar `perceptual_volume_gain` en el callback de salida `cpal` conservando el valor logico del slider (`0.0..=1.0`) en `Snapshot::volume` y `Preferences::volume`.
-  - Agregar pruebas unitarias verificando monotonicidad, silencio en 0%, unidad en 100%, y atenuacion aproximada de -10 dB en 75%, -20 dB en 50% y -30 dB en 25%.
+## Fase 0 | Línea base y protocolo
 
-### 1.2 Normalizacion de Audio en Tiempo Real (`crates/yt-reflect-audio/src/normalize.rs`)
-- Crear modulo `normalize.rs` con `LoudnessNormalizer`:
-  - Filtro de ponderacion K (BS.1770: high-shelf +4 dB a ~1681 Hz y high-pass a ~38 Hz) parametrizado por frecuencia de muestreo.
-  - Ventana movil de energia RMS momentanea/corta (~400 ms) con compuerta de silencio (-60 LUFS) para evitar amplificar ruido de fondo en pausas o inicios suaves.
-  - Ganancia objetivo a `-14.0 LUFS` con limites seguros (`-12 dB` a `+9 dB`).
-  - Envolvente suave de ataque rapido (para evitar picos repentinos) y liberacion lenta (para evitar efecto de bombeo).
-  - Limitador suave de techo (`-1.0 dBTP` / `0.891` lineal) con bypass limpio al cambiar de pista o desactivar la opcion.
-  - Integrar en el worker de `crates/yt-reflect-audio/src/lib.rs` mediante `Command::Normalization(bool)` y `Audio::set_normalization(&self, enabled: bool)`.
-  - Resetear estado al cargar o buscar en una pista.
-  - Pruebas unitarias verificando que una senal baja y una senal alta convergen hacia niveles consistentes sin saturar.
+### Mapa del código de origen
 
----
+1. `crates/yt-reflect-ui/src/gpu.rs` contiene GraphicsInstance, GraphicsTarget y Renderer. Windows elige DX12 por defecto y respeta WGPU_BACKEND. El manifiesto Windows compila Vulkan y DX12. El adaptador se pide con LowPower, superficie compatible y force_fallback_adapter desactivado. Se parte de downlevel_defaults ajustado a la resolución y se pide max_non_sampler_bindings de 4096. Verificar qué límites hacen falta realmente.
+2. Renderer::draw sube la miniatura suavizada, configura o recupera la superficie, escribe viewport y óptica, aplica el filtro separable del fondo si cambió, reúne quads y genera tres rangos ordenados. Primero va el contenido de base, luego las sombras, por último los elementos superpuestos. La base se limpia y se vuelve a dibujar. Si hay vidrio o blur de borde corren tres reducciones y dos ampliaciones. Se reutilizan los destinos de mitad y cuarto. No contar cinco texturas.
+3. La escala de vidrio original es 75 por ciento, regulable de 50 a 100. El vidrio directo usa resolución completa para áreas de hasta 20 000 píxeles físicos o escala 100. El grande se procesa en una textura escalada y luego se compone. Ya existen scissors por panel. El último pase dibuja la base, los efectos de borde, las sombras, cada panel en orden y el overlay. Los tiempos de un pase agregado no separan sus draws.
+4. `glass.wgsl` usa coordenadas del píxel físico para el grano, sin reloj ni generador externo. La normal viene de cuatro SDF. Hay AA por cobertura y sobremuestreo óptico en el bisel. Dentro todavía pueden actuar profundidad, aberración, tinte, especular y grano. El kernel Kawase emplea nueve muestras por destino. El desenfoque gaussiano del fondo ya tiene dos ejes y marca de suciedad.
+5. `scene.wgsl` reúne iconos SDF, texto, imágenes, sombras, barras y fondo. Examinar los accesos a texturas previos a elegir el tipo. El blur real de glifo depende de sigma, con radio ceil(2.5 × sigma), muestras bilineales agrupadas y límites suaves por glifo. No asumir un kernel constante de 5 por 5. Las miniaturas de respaldo pueden hacer 81 muestras.
+6. `text.rs` cachea glifos por carácter, tamaño y peso. R8Unorm ya existe. Las UV se normalizan a 4096 y el shader corrige el alto físico. El atlas empieza en 4096 × 256 y crece por potencias de dos. Las miniaturas comienzan en 1 × 1 y pasan a filas de 16 celdas de 256, con área útil de 254, hasta 256 entradas LRU. Considerar el efecto del aspecto del atlas en sigma.
+7. `bootstrap.rs` dibuja el arranque mediante softbuffer. No mide el vidrio final. `spring.rs` integra en subpasos con dt acotado. No cambiar umbrales, coeficientes, oleaje, vinilo ni splash.
+8. `apps/yt-reflect-desktop/src/main.rs` ya mantiene dirty y usa Wait o WaitUntil según plazos. Revisar render, redraw, hide_window, resumed, user_event, window_event y about_to_wait. El ocultamiento libera gráficos. Distinguir bombeo de audio, diagnósticos, reintentos, cargas de imágenes, animaciones y fotogramas de fondo de una presentación efectiva. La app de producción con --window-smoke fuerza actividad y sale en la primera presentación. No usar ese comportamiento para medir reposo.
 
-## Fase 2: Motor de Audio Espacial Dolby Atmos con JOCForge (`crates/yt-reflect-audio`)
+### Cómo medir sin contaminar la aplicación
 
-### 2.1 Dependencia JOCForge
-- Archivo: `crates/yt-reflect-audio/Cargo.toml`
-- Agregar dependencia `jocforge-domain` desde el repositorio oficial `https://github.com/chyinan/JOCForge` (`default-features = false` para evitar dependencias innecesarias de paralelismo en el hilo de audio en tiempo real).
+1. Generar una copia en `target/glass-lab` solo con manifests, fuentes, assets y dependencias locales. Instrumentar esa copia. Usar el Cargo.lock original y la misma carpeta de dependencias compiladas. No introducir flags de producto ni requerir TIMESTAMP_QUERY en producción. Mantener los scripts de laboratorio separados de la aplicación.
+2. Para el instrumento de escritorio, desde la raíz en PowerShell ejecutar las órdenes siguientes. Repetir la preparación después de modificar código. No sobrescribir el binario de la aplicación normal al hacer las mediciones finales.
 
-### 2.2 Procesador Espacial Atmos (`crates/yt-reflect-audio/src/atmos.rs`)
-- Utilizar directamente la geometria de camas 7.1.2 de JOCForge (`jocforge_domain::spatial::bed_source_points::selected_bed_source_points()`) que define las 9 posiciones espaciales normalizadas `(x, y, z)` (L, R, C, Lss, Rss, Lrs, Rrs, Ltf, Rtf) mas canal LFE.
-- Pipeline DSP en tiempo real por muestra/bloque:
-  1. Descomposicion Mid/Side y separacion multibanda (LFE sub-grave < 90 Hz, presencia central vocal 250 Hz - 4 kHz, aire/altura > 4.5 kHz, ambiente lateral).
-  2. Distribucion de senal hacia la matriz de 10 canales 7.1.2 (9 camas JOCForge + LFE) ponderada por las coordenadas `(x, y, z)` de `BedSourcePoint`.
-  3. Proyeccion binaural HRTF ligera (ITD mediante lineas de retardo cortas, ILD dependiente de azimut `x`, filtrado de elevacion/pinna dependiente de `z` para los canales Top-Front `Ltf/Rtf`, y cola de difusion espacial sutil de 4 etapas all-pass) para auriculares y parlantes estereo.
-  4. Compensacion automatica de sonoridad y limitador suave para evitar clipping al activar Atmos.
-  5. Crossfade suave (~20 ms) entre senal seca (bypass) y procesada (Atmos) al activar/desactivar en vivo.
-- Integrar en `crates/yt-reflect-audio/src/lib.rs` mediante `Command::DolbyAtmos(bool)` y `Audio::set_dolby_atmos(&self, enabled: bool)`.
-- Pruebas unitarias verificando inicializacion con `jocforge-domain`, estabilidad numerica (sin NaN/Inf), respuesta espacial diferencial y bypass limpio.
+```powershell
+python tools/glass/prepare.py idle
+cargo build --manifest-path target/glass-lab/Cargo.toml --target-dir target --bin glass-idle
+target/debug/glass-idle.exe --window-smoke
+```
 
-### 2.3 Seleccion de Dispositivo de Salida de Audio
-- Permitir listar dispositivos de salida disponibles via `cpal` (`yt_reflect_audio::list_output_devices() -> Vec<String>`) y seleccionar un dispositivo especifico (`Audio::set_output_device(&self, name: Option<String>)`) con respaldo automatico al dispositivo predeterminado del sistema si el elegido se desconecta.
+3. Usar el arranque efímero sin feeds. Solo en la copia desactivar el bucle forzado y la salida inmediata del smoke. Programar límites de observación a 3, 6, 9 y 12 s. Confirmar que el renderer existe al empezar el reposo. Contar llamadas a draw y present efectivas después de estabilizar. Registrar también si hay entrada o cambios del sistema. Una ventana minimizada y una oculta deben tener cero presentaciones. Si el muestreo modifica el resultado, explicar el sesgo y repetir.
+4. Para GPU, crear una ventana invisible para seleccionar formato y adaptador. Usar el mismo Renderer, compose_ui, dimensiones físicas, escala, pipelines, shaders, orden de capas y mezcla. Renderizar a una textura copiable del mismo formato. No contar la copia a CPU ni la espera del compositor como tiempo de GPU. Imprimir modelo, backend, formato, dimensiones y escala. Si hay timestamp queries, registrar inicio y fin de cada pase y usar el período de la cola. Medir también el intervalo de GPU entre el primer inicio y el último fin. Si faltan consultas, identificar qué tiempos son de CPU y qué sincronización incluyen.
+5. Crear datos locales idénticos de portada, miniaturas, tarjetas, pistas, letra temporizada y niveles. Fijar tiempo de animación, fase y posición para capturas, terminar la transición de portada y conservar el grano por coordenada. En rendimiento hacer avanzar la posición de reproducción y la fase con pasos deterministas. No cronometrar exclusivamente el mismo frame inmóvil. Separar el primer frame, calentamiento y mediciones en régimen estable. Registrar mediana y p95, número de muestras y draws. Repetir si se solapan resultados por variación térmica o energía.
+6. Cubrir Home, Radio, Library, Explore, Search, Artist, Album, Playlist, Browse, cada LibrarySection, Settings con sus ocho pestañas y NowPlaying en Song, Video y Lyrics con Squared, ReflectModern, ReflectGlass, ReflectPulse, AppleMusic, AppleMusicV2, Hero, Vinyl y Compact. El vídeo embebido externo queda fuera del framebuffer de wgpu. Añadir muestras con fondo personalizado, actualización de sus píxeles sin cambio de tamaño y cambios de escala o AA. Distinguir los datos sintéticos de una sesión real.
+7. Guardar PNG RGBA sin pérdidas. Convertir BGRA solo al exportar. Comparar todas las imágenes por nombre, dimensiones y cuatro canales en enteros con signo. Calcular máximo absoluto por canal, píxeles fuera de tolerancia y peor caso. Exigir conjuntos completos y error de hasta 2 inclusive. Una media pequeña no salva un píxel fuera del límite. Verificar que la repetición del original sea estable.
+8. Registrar dimensiones y bytes por textura viva única. Multiplicar por cuatro para RGBA8 y por uno para R8. Separar recursos transitorios, destinos compartidos, buffers, swapchain y textura de lectura. Consultar el informe de asignación del dispositivo si está disponible. No confundir bytes lógicos, reserva del driver, RAM del proceso o VRAM física residente. Calcular reducción con el mismo conjunto de imágenes en ambos extremos.
+9. Parar antes del primer cambio de producción y comunicar la línea base, incluso si algún apartado tiene una limitación comprobada. Mantener intactos los PNG y registros originales.
 
----
+## Fase 1 | Evitar trabajo repetido
 
-## Fase 3: Integracion con Discord (`apps/yt-reflect-desktop`)
+1. Contrastar las mediciones con la condición update y los eventos que llaman a redraw. Si el reposo ya da cero no reescribir el scheduler. Mantener el manejo de exposiciones, redimensionado, foco y recuperación. No detener llamadas necesarias para el audio o el temporizador de vídeo. Probar ocultar, restaurar, minimizar y reanudar.
+2. Antes de volver a pintar la base, comparar su descripción de renderizado real. Preferir comparación exacta de quads ya convertidos a coordenadas físicas y color de limpieza frente a hashes con colisiones. Mantener el procesamiento necesario para el atlas, hits, LRU, imágenes faltantes y animación de portada. Vigilar el coste en CPU de copias y comparaciones. Si se omite una subida parcial del buffer, respetar los offsets y los cambios de longitud.
+3. Invalidar cuando cambie cualquier entrada que afecte al resultado. Incluir tamaño, escala, nueva superficie o dispositivo, cambios de recursos usados, filtros, uploads sobre la misma textura, reciclaje de celdas y glifos. Un fotograma decodificado del fondo debe invalidar su contenido aunque mantenga las dimensiones. No invalidar el fondo por mero avance del reloj.
+4. Cachear el resultado final de blur por contenido de base y radio efectivo tap. Distinguir entre blur no solicitado y resultado válido. Si cambió la base cuando no había paneles, el próximo vidrio debe generar su blur. La salida escalada depende además de la lista ordenada de ópticas, recortes y escala. La luz, opacidad, cromatismo, AA, profundidad y controles laterales cuentan. Nunca reutilizar una textura recién creada hasta escribirla.
+5. Para zonas sucias probar una imagen persistente de composición si la superficie admite COPY_DST. Las imágenes de swapchain alternan y pueden perder contenido. No cargar directamente los píxeles de la presentación anterior desde ellas. Acotar el daño con la unión de límites anteriores y actuales, incluir las extensiones de blur y sombras, redondear hacia fuera, intersectar con cada scissor, mantener el orden y reponer también el fondo bajo los elementos que desaparecen. Si cambia el orden o no se demuestra la dependencia, repintar de forma conservadora. Medir la memoria de la imagen adicional y el coste de copiar a superficie. Si perjudica la meta de memoria, explorar reutilizar destinos existentes sin conflictos de lectura y escritura.
+6. Probar secuencias con y sin cristal, barra en avance y retroceso, cambio de longitud del texto del reloj, cambio de carátula, scroll, overlay emergente, vídeo de fondo y vuelta a una escena anterior. Comparar cada transición contra renderizado completo. Evitar que la caché esconda un frame atrasado.
 
-### 3.1 Discord Rich Presence (`apps/yt-reflect-desktop/src/discord.rs`)
-- Cliente IPC nativo en Rust sin dependencias externas pesadas:
-  - En Windows: conexion sobre named pipes `\\.\pipe\discord-ipc-0` hasta `discord-ipc-9`.
-  - Protocolo binario oficial de Discord IPC (cabecera de 8 bytes: opcode u32 LE + longitud u32 LE + payload JSON).
-  - Handshake (`opcode 0`) con Client ID de aplicacion Discord para YT-Reflect.
-  - Envio de `SET_ACTIVITY` (`opcode 1`) con:
-    - `type: 2` (Listening)
-    - `details`: titulo de la cancion
-    - `state`: artista y album
-    - `timestamps`: `start` y `end` calculados desde la posicion y duracion reales cuando esta reproduciendo (omitidos en pausa)
-    - `assets`: `large_image` con URL de portada del track y `large_text` con nombre del album / "YT-Reflect"
-    - `buttons`: enlace directo "Listen on YouTube Music" (`https://music.youtube.com/watch?v=...`) cuando hay ID de video valido
-  - Reconexion automatica con backoff si Discord se abre despues de YT-Reflect o se reinicia.
-  - Limpieza inmediata de la actividad (`activity: null`) cuando se desactiva el toggle o al cerrar la aplicacion.
+## Fase 2 | Píxeles y shaders
 
-### 3.2 Proteccion de Musica en Transmisiones de Discord (`apps/yt-reflect-desktop/src/discord_stream.rs`)
-- En Windows, hilo de monitoreo ligero (cada ~1.5 segundos, solo activo cuando la opcion esta habilitada):
-  - Detecta si Discord (`Discord.exe`, `DiscordPTB.exe`, `DiscordCanary.exe`) tiene una transmision o pantalla compartida activa mediante inspeccion no invasiva de ventanas de captura/overlay de Go Live y sesiones de audio de Discord (sin inyeccion de procesos ni hooks invasivos).
-  - Cuando detecta transmision activa y `discord_mute_on_stream` esta habilitado:
-    - Silencia automaticamente la salida de audio de YT-Reflect (respetando el estado de silencio manual previo del usuario).
-    - Al finalizar la transmision, restaura el audio automaticamente.
-  - Adicionalmente, en la misma pestana de configuracion de Discord se incluye el selector de dispositivo de salida dedicado para usuarios que deseen enviar YT-Reflect a una salida virtual/secundaria excluida de Discord y seguir escuchando musica privadamente mientras transmiten.
+1. Usar los tiempos residuales para ordenar experimentos. Para recortar blur partir de los rectángulos visibles de paneles y edge_blurs. Expandir por desplazamiento máximo de lente, magnificación y dispersión, desplazamiento de muestras AA, filtrado bilineal y clamp. Propagar demanda desde la salida hacia atrás en cada nivel con relación exacta de tamaños, tap de bajada y 0.7 × tap de subida. Incluir los vecinos de las esquinas y redondeos de niveles impares. Si el conjunto ocupa toda la ventana o aumenta mucho los draws, conservar el pase completo. Si se cachea un área parcial, invalidar al ampliar o mover la demanda.
+2. Calcular qué puede omitirse cuando t vale 1 y slope vale 0. Conservar el desplazamiento por profundidad, los tres canales cuando diverjan y el término especular incluso en la zona plana. La normal puede intervenir en la línea de borde más allá del bisel. Evitar ramas que vuelvan indefinidas las derivadas. Mantener la misma posición de grano y cuantización en cada destino.
+3. Para AA comparar la cobertura SDF existente con el trabajo óptico por muestra. No sustituir el muestreo de una imagen variable por cobertura geométrica sin comprobar los bordes con patrones de alto contraste. Probar ajustes 1, 4 y 16 cuando estén disponibles. Descartar cualquier atajo que falle una captura o anule un ajuste.
+4. Llevar lecturas de textura al tipo de elemento que las consume, comprobar si el compilador ya lo hacía y medir. Buscar overdraw sin mover capas semitransparentes. No fusionar pases que introduzcan realimentación de textura, eliminen cuantizaciones intermedias o cambien la mezcla sRGB.
+5. Para letras, medir el coste de las líneas desenfocadas frente a las activas. Aprovechar que los quads de glifo están redondeados a píxeles. Evaluar reutilizar máscaras por glifo, fuente, radio exacto, escala, límites y generación de atlas. Como alternativa evaluar dos ejes manteniendo pesos, bordes y precisión. Evitar cachés ilimitadas por valores continuos durante una animación. Conservar el resaltado parcial de palabra y las opacidades. Comparar transiciones entre líneas, caracteres de reserva y tamaños extremos.
 
----
+## Fase 3 | Memoria
 
-## Fase 4: Controles en Segundo Plano en el System Tray (`apps/yt-reflect-desktop`)
+1. Construir inventario de destinos por estado. A escala 100 o sin panel grande no se necesita color escalado. Sin vidrio ni blur de borde no se necesita pirámide. Crear al primer uso, invalidar al cambiar tamaños y evitar reservar simultáneamente dos generaciones en régimen estable. Medir también el coste de asignar y liberar repetidamente durante animaciones.
+2. Mantener la capacidad de 256 miniaturas, su resolución útil y la política LRU. Evaluar páginas independientes de hasta 8 × 8 celdas, con crecimiento en filas según demanda. Evitar reservar las cuatro páginas desde el inicio. Mantener un espacio UV lógico estable cuando haga falta para no alterar la relación entre sigma horizontal y vertical. Conservar márgenes de un texel. Evitar arrays de bindings que exijan extensiones opcionales.
+3. Mantener R8 para glifos. Usar el mismo sistema de coordenadas lógicas o traducir bounds y clips de forma exacta. Comprobar expansión, sustitución y salto a otra página antes de que quads ya emitidos lean memoria reciclada. Evitar cambiar el orden de los elementos al agrupar por página. Probar los índices frontera 0, 7, 8, 63, 64, 127, 128, 255 y reemplazo 256. Medir con pocos recursos, ocupación intermedia y atlas lleno.
+4. Reportar la memoria mínima que exigen los datos conservados. Por ejemplo, 256 imágenes RGBA de 254 × 254 requieren 66 064 384 bytes útiles sin compresión, incluso antes de sus márgenes. No prometer un ahorro fijo por paginación de un atlas lleno. Cuantificar el resultado con el inventario real sin extrapolarlo a toda la VRAM.
 
-### 4.1 Extension de `apps/yt-reflect-desktop/src/tray.rs`
-- Ampliar `TrayAction`:
-  - `Show`
-  - `PlayPause`
-  - `Next`
-  - `Previous`
-  - `Exit`
-- Estado compartido `TrayStatus` (`playing: bool`, `title: String`, `artist: String`) actualizable desde `main.rs` mediante `SystemTray::update_status(...)`:
-  - Actualiza dinamicamente el menu contextual al hacer clic derecho:
-    - Encabezado informativo deshabilitado con la pista actual (si existe)
-    - `"Pause"` o `"Play"` segun el estado actual
-    - `"Next Track"`
-    - `"Previous Track"`
-    - Separador
-    - `"Open Youtube Reflect"`
-    - `"Exit"`
-  - Actualiza el tooltip del icono en la bandeja (`Shell_NotifyIconW(NIM_MODIFY, ...)`) con el titulo y artista en reproduccion.
-- Conectar las nuevas acciones en `apps/yt-reflect-desktop/src/main.rs` llamando a `self.activate(UiAction::TogglePlay)`, `self.activate(UiAction::Next)` y `self.activate(UiAction::Previous)` incluso con la ventana oculta en segundo plano.
+## Fase 4 | Compatibilidad
 
----
+1. Revisar el manifiesto de la UI y las implementaciones de wgpu instaladas. Compilar GLES en Windows. Mantener la elección inicial preferida y el override explícito del entorno. Si el backend principal no presenta o no crea dispositivo, evaluar el siguiente compatible y por último software disponible. No convertir el arranque con softbuffer en una supuesta prueba de Liquid Glass.
+2. Seleccionar adaptadores compatibles con la superficie. Validar límites para texturas, atributos, uniformes dinámicos, offsets alineados, grupos, samplers y formatos de color. No solicitar features de telemetría al binario final. Comprobar que una resolución o recurso fuera de límites no provoque un panic. No reducir resolución como remedio silencioso. Preservar la creación de superficie en el hilo apropiado.
+3. Verificar DX12, Vulkan, GL y, si están instalados, WARP o llvmpipe. Registrar identidad y tipo real del adaptador. Probar tanto el inicio como una escena completa. Separar compilación de una ruta, creación de dispositivo y ejecución real. No inferir compatibilidad con una iGPU antigua a partir de una GPU moderna. Si falta un runtime o controlador, registrar el error concreto y dejar la prueba pendiente.
+4. Comprobar que el respaldo automático se active ante fallo real o inducido dentro del laboratorio, sin cambiar la CLI. Comparar imágenes dentro del mismo backend. Reportar por separado diferencias entre controladores.
 
-## Fase 5: Preferencias e Interfaz de Usuario (`crates/yt-reflect-ui`, `apps/yt-reflect-desktop`)
+## Reglas de aceptación, commits y entrega
 
-### 5.1 Preferencias (`apps/yt-reflect-desktop/src/prefs.rs`)
-- Agregar campos persistentes con valores por defecto seguros (`#[serde(default)]`):
-  - `audio_normalization: bool` (default: `false`)
-  - `dolby_atmos: bool` (default: `false`)
-  - `audio_output_device: Option<String>` (default: `None` -> dispositivo predeterminado)
-  - `discord_rpc_enabled: bool` (default: `false`)
-  - `discord_mute_on_stream: bool` (default: `false`)
-  - `discord_client_id: Option<String>` (default: `None` -> usa Client ID integrado)
+- Hacer un cambio lógico por commit local. Incluir en el mismo lote las pruebas específicas y la actualización del TODO. No mezclar una optimización de shader con un cambio de caché o de selección del dispositivo. Usar git add con rutas concretas y revisar git diff --cached. No incorporar binarios, PNG masivos ni logs al historial.
+- Medir el candidato antes de conservarlo y tras cada commit repetir capturas, benchmark, `cargo test --workspace` y `cargo clippy --workspace --all-targets -- -D warnings`. Guardar salida y código de retorno por separado. Si Clippy descubre más fallos anteriores al desbloquear los dos conocidos, registrarlos. No ocultar advertencias mediante excepciones globales.
+- Comparar con la referencia inicial y con el último cambio aceptado. Si la diferencia supera 2/255 en cualquier canal o no hay mejora reproducible en el objetivo medido, deshacer solo el experimento propio. No resetear el árbol de trabajo. Para compatibilidad la evidencia de mejora es ejecutar una ruta antes inaccesible. Dejar registro de ensayos rechazados.
+- Para cada escena calcular factor como mediana inicial dividida por mediana final. Informar p95 y número de draws. La reducción de memoria es 100 × (1 − bytes finales / bytes iniciales). Comparar con las metas de 5× y 50 por ciento. Si un pase intacto ya cuesta más de una quinta parte del frame de referencia, cuantificar por qué eliminar solo los otros pases no alcanza. Una limitación de un experimento no constituye prueba general de imposibilidad.
+- Al finalizar, comprobar el estado del repositorio y que no queden procesos del instrumento. Entregar links al plan, registros y capturas. Enumerar configuración, hardware, escala, tiempos, máximo por canal, frames de reposo, ramas no probadas y resultados fallidos. No inventar cifras ni marcar un objetivo pendiente como cumplido.
 
-### 5.2 UI de Configuracion (`crates/yt-reflect-ui/src/lib.rs`, `crates/yt-reflect-ui/src/ui.rs`)
-- Agregar pestana `SettingsTab::Discord` ("Discord") en `SettingsTab::ALL`.
-- En `SettingsTab::Equalizer` (Audio & Equalizer):
-  - Toggle `Audio Normalization (-14 LUFS)` (`UiAction::ToggleAudioNormalization`)
-  - Toggle `Dolby Atmos Spatial Engine (JOCForge)` (`UiAction::ToggleDolbyAtmos`)
-  - Selector de dispositivo de salida de audio (`UiAction::SelectAudioOutputDevice`)
-- En `SettingsTab::Discord`:
-  - Tarjeta de estado de conexion de Discord Rich Presence (Connected / Disconnected / Disabled)
-  - Toggle `Enable Discord Rich Presence` (`UiAction::ToggleDiscordRpc`)
-  - Toggle `Mute music during Discord streams` (`UiAction::ToggleDiscordMuteOnStream`) con indicador de estado cuando una transmision esta activa
-  - Acceso rapido al selector de dispositivo de salida para ruteo separado en transmisiones
-- Mantener el estilo visual existente (sin emojis, sin gradientes de color nuevos, tipografia consistente).
+## Bitácora de ejecución
 
----
+| Etapa | Resultado | Evidencia |
+|---|---|---|
+| Inspección inicial | Base 21d6c68 leída. Sin cambios de renderizado | Archivos indicados en el mapa |
+| Pruebas iniciales | 60 aprobadas y 5 ignoradas | target/glass-baseline-test.log |
+| Clippy inicial | Falla too_many_arguments en compose_output_device_picker y compose_settings_discord | target/glass-baseline-clippy.log |
+| Instrumento de reposo | Cero draws y presents en 3 s por estado visible, minimizado y oculto | target/idle-before.log |
+| Referencia | 55 casos, dos capturas por caso, repetición con error máximo 0 RGBA | target/glass/base y target/glass/repeat |
 
-## Fase 6: Verificacion, Version 1.1.0, Push y Despliegue
+### Reproducción del laboratorio GPU en Windows
 
-1. Actualizar version a `1.1.0`:
-   - `Cargo.toml` (`version = "1.1.0"`)
-   - `apps/yt-reflect-desktop/build.rs` (`ProductVersion = "1.1.0"`, `FileVersion = "1.1.0.0"`)
-   - `crates/yt-reflect-ui/src/lib.rs` (`APP_VERSION = "1.1.0"`)
-   - `README.md` (documentar todas las nuevas funcionalidades y arquitectura de modulos nuevos)
-2. Ejecutar pruebas completas:
-   - `cargo test --workspace`
-   - Verificar que todos los tests existentes y nuevos pasen sin errores.
-3. Compilar binario de produccion:
-   - `cargo build --release -p yt-reflect-desktop`
-4. Preparar artefacto de descarga:
-   - Copiar `target/release/yt-reflect-desktop.exe` a `YT-Reflect-Windows-x64-1.1.0.exe` (fuera del commit de git o en carpeta temporal que se elimina tras subir la release).
-5. Git commit, tag `v1.1.0` y push a `origin main` y `origin v1.1.0`.
-6. Crear GitHub Release `v1.1.0` con `gh release create v1.1.0` adjuntando `YT-Reflect-Windows-x64-1.1.0.exe` y notas detalladas de la version.
+Ejecutar desde la raíz con un nombre de corrida nuevo. Se necesita Python con numpy y Pillow. No ejecutar prepare.py idle mientras se compila el laboratorio GPU. En el modo de vídeo la propia UI fuerza Squared independientemente del layout guardado. La prueba cambia la posición y las fases a 60 Hz simulados. El caso de fondo alterna dos imágenes de 512 × 512 cada frame. No se miden decodificación ni presentación del escritorio.
+
+```powershell
+python tools/glass/prepare.py
+cargo rustc --manifest-path target/glass-lab/Cargo.toml --target-dir target --bin yt-reflect-ui -p yt-reflect-ui -- -C link-arg=/STACK:16777216
+python tools/glass/run.py candidato
+python tools/glass/report.py target/glass/base target/glass/candidato
+```
+
+El instrumento usa el perfil dev y 16 MiB de pila para el ejecutable de medición. Se usa el mismo perfil en ambas series. Tiempo de GPU desde el primer inicio al último fin de pase. Datos crudos en frames.csv, inventario y adaptador en resources.log. Si falta TIMESTAMP_QUERY se registra tiempo CPU hasta la espera del dispositivo. La copia de capturas ocurre fuera de las consultas. Cada serie principal tiene 10 frames de calentamiento y 35 medidos. Cada PNG conserva el primer y el último estado en archivos separados.
+
+| Escena | Mediana inicial µs | p95 µs | Draws | Base µs | Vidrio escalado µs | Final µs |
+|---|---:|---:|---:|---:|---:|---:|
+| Home | 1035,05 | 1180,11 | 24 | 204,84 | 253,96 | 336,46 |
+| Song-Squared | 1113,96 | 1154,74 | 23 | 265,73 | 0 | 601,41 |
+| Lyrics-Squared | 2096,67 | 2147,99 | 12 | 262,24 | 0 | 1583,96 |
+| Settings-LiquidGlass | 1036,09 | 1066,62 | 26 | 138,38 | 254,48 | 402,66 |
+| Wallpaper-75 | 1856,25 | 1934,44 | 26 | 623,85 | 255,42 | 340,88 |
+
+Intel UHD DX12, 1280 × 820, DPI 1, BGRA8 sRGB, 52,083332 ns por tick. Base de 26,281 MiB en texturas propias de las cuatro escenas principales. Atlas de miniaturas 16 MiB, portada 2,25 MiB, glifos 1 MiB, base 4 198 400 bytes, vidrio escalado 2 361 600, pirámide 776 160, logo 36 864 y dos texturas vacías de 4 bytes. El fondo añade 3 MiB. Informe del asignador al final con instrumentación de 39 387 136 bytes asignados y 75 628 544 reservados. No se midió residencia física.
+
+### Cambios y verificaciones posteriores
