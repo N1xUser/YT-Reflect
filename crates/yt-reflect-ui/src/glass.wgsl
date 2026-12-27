@@ -209,11 +209,11 @@ fn glass_composite(v: VertexOut) -> @location(0) vec4<f32> {
     }
     let sampled = textureSampleLevel(scene, bilinear, clamp(v.uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0);
     let base_rgb = sampled.rgb / max(sampled.a, 0.001);
-    var normal = vec2<f32>(0.0);
     let rim_w = max(u.extra.y, 0.65);
-    if (-d < 1.5 * rim_w) {
-        normal = lens_normal(p);
+    if (-d > max(1.5 * rim_w, aa)) {
+        return vec4<f32>(clamp(base_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0) * u.highlight_rgb.a;
     }
+    let normal = lens_normal(p);
     let rim_line = 1.0 - smoothstep(0.0, rim_w, abs(d + rim_w * 0.45));
     let rim_dir = 0.16
         + 0.68 * max(dot(normal, u.lighting.zw), 0.0)
