@@ -18,7 +18,7 @@ winit.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 memmap2 = "0.9"
-wgpu = { version = "29.0.3", default-features = false, features = ["dx12", "vulkan", "wgsl"] }
+wgpu = { version = "29.0.3", default-features = false, features = ["dx12", "vulkan", "gles", "wgsl"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 wgpu = { version = "29.0.3", default-features = false, features = ["vulkan", "gles", "wgsl"] }

@@ -90,11 +90,10 @@ fn thumbnail_origin(index: u32) -> (u32, u32) {
 
 impl ThumbnailAtlas {
     fn new(device: &Device) -> Self {
-        let texture = texture(
+        let texture = atlas_texture(
             device,
             "Thumbnail atlas",
-            1,
-            1,
+            extent(1, 1),
             TextureFormat::Rgba8UnormSrgb,
             TextureUsages::COPY_DST,
         );
@@ -474,7 +473,7 @@ impl Default for GraphicsInstance {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         #[cfg(target_os = "windows")]
         {
-            desc.backends = wgpu::Backends::DX12;
+            desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -512,24 +511,58 @@ impl GraphicsInstance {
 
 impl Renderer {
     pub fn new(window: Arc<Window>, target: GraphicsTarget) -> Result<Self, String> {
-        use wgpu::VertexStepMode;
-        let atlas = TextAtlas::load()?;
         let GraphicsTarget {
             instance,
             surface,
             size,
         } = target;
-        let options = wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        };
-        let adapter =
-            pollster::block_on(instance.request_adapter(&options)).map_err(|e| e.to_string())?;
+        let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        adapters.sort_by_key(|a| {
+            let info = a.get_info();
+            let backend = match info.backend {
+                wgpu::Backend::Dx12 => 0,
+                wgpu::Backend::Vulkan => 1,
+                _ => 2,
+            };
+            (
+                info.device_type == wgpu::DeviceType::Cpu,
+                backend,
+                info.device_type != wgpu::DeviceType::IntegratedGpu,
+            )
+        });
+        let mut error = String::from("No compatible graphics adapter");
+        let mut output = Some(surface);
+        for adapter in adapters {
+            let limits = adapter.limits();
+            if limits.max_texture_dimension_2d < size.width.max(size.height).max(crate::text::PAGE)
+                || limits.max_texture_array_layers < THUMB_SLOTS as u32 / PAGE_CELLS
+                || !adapter.is_surface_supported(output.as_ref().unwrap())
+            {
+                continue;
+            }
+            match Self::from_adapter(window.clone(), &mut output, size, adapter) {
+                Ok(renderer) => return Ok(renderer),
+                Err(reason) => error = reason,
+            }
+        }
+        Err(error)
+    }
+
+    fn from_adapter(
+        window: Arc<Window>,
+        output: &mut Option<wgpu::Surface<'static>>,
+        size: winit::dpi::PhysicalSize<u32>,
+        adapter: wgpu::Adapter,
+    ) -> Result<Self, String> {
+        use wgpu::VertexStepMode;
+        let surface = output.as_ref().unwrap();
         #[cfg(feature = "memory-profile")]
         eprintln!("adapter,{:?}", adapter.get_info().backend);
-        let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
-        limits.max_non_sampler_bindings = 4096;
+        let mut limits = wgpu::Limits::downlevel_webgl2_defaults()
+            .using_resolution(adapter.limits())
+            .using_alignment(adapter.limits());
+        limits.max_non_sampler_bindings = adapter.limits().max_non_sampler_bindings.min(4096);
+        limits.max_texture_array_layers = THUMB_SLOTS as u32 / PAGE_CELLS;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("YT-Reflect graphics"),
             required_limits: limits,
@@ -554,6 +587,8 @@ impl Renderer {
         config.desired_maximum_frame_latency = 1;
         let present_modes = surface.get_capabilities(&adapter).present_modes;
 
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Scene resources"),
             entries: &[
@@ -676,6 +711,12 @@ impl Renderer {
             Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             &[],
         );
+        let invalid = pollster::block_on(validation.pop());
+        let failed = pollster::block_on(internal.pop());
+        if let Some(error) = invalid.or(failed) {
+            return Err(error.to_string());
+        }
+        let atlas = TextAtlas::load()?;
         let screen_uniform = buffer(&device, "Viewport", 16, BufferUsages::UNIFORM);
         let alignment = device.limits().min_uniform_buffer_offset_alignment.max(1);
         let optics_stride = (size_of::<Optics>() as u32).div_ceil(alignment) * alignment;
@@ -691,11 +732,10 @@ impl Renderer {
             (MAX_QUADS * size_of::<Quad>()) as u64,
             BufferUsages::VERTEX,
         );
-        let glyphs = texture(
+        let glyphs = atlas_texture(
             &device,
             "Glyph atlas",
-            crate::text::PAGE,
-            64,
+            extent(crate::text::PAGE, 64),
             TextureFormat::R8Unorm,
             TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
         );
@@ -772,7 +812,7 @@ impl Renderer {
         let staging = StagingBelt::new(device.clone(), 128 * 1024);
         Ok(Self {
             window,
-            surface,
+            surface: output.take().unwrap(),
             config,
             device,
             queue,
@@ -1990,10 +2030,24 @@ pub(crate) fn texture(
     format: TextureFormat,
     usage: TextureUsages,
 ) -> Texture {
-    atlas_texture(device, label, extent(width, height), format, usage)
+    create_texture(device, label, extent(width, height), format, usage)
 }
 
 pub(crate) fn atlas_texture(
+    device: &Device,
+    label: &str,
+    size: Extent3d,
+    format: TextureFormat,
+    usage: TextureUsages,
+) -> Texture {
+    let mut size = size;
+    if device.adapter_info().backend == wgpu::Backend::Gl {
+        size.depth_or_array_layers = size.depth_or_array_layers.max(2);
+    }
+    create_texture(device, label, size, format, usage)
+}
+
+fn create_texture(
     device: &Device,
     label: &str,
     size: Extent3d,

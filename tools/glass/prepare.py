@@ -18,6 +18,14 @@ def inject(before, after):
     assert before in code, before
     code = code.replace(before, after)
 
+inject("for adapter in adapters {", """for adapter in adapters {
+        eprintln!("candidate {:?}", adapter.get_info());
+        if std::env::var_os("GLASS_TEST_CPU").is_some() && adapter.get_info().device_type != wgpu::DeviceType::Cpu {
+            continue;
+        }""")
+inject("let scene_layout = device.create_bind_group_layout", """eprintln!("device {:?}",device.adapter_info());
+        let scene_layout = device.create_bind_group_layout""")
+
 if "idle" in sys.argv:
     inject("pass.draw(", 'eprintln!("draw"); pass.draw(')
     gpu.write_text(code, "utf8")

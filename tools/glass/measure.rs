@@ -363,7 +363,17 @@ pub fn measure() {
             name.as_str(),
             "Home" | "Settings-LiquidGlass" | "Song-Squared" | "Lyrics-Squared" | "Wallpaper-75"
         );
-        let count = if timed { 45 } else { 2 };
+        let quick = std::env::var_os("GLASS_QUICK").is_some();
+        if quick && !timed {
+            continue;
+        }
+        let count = if quick {
+            3
+        } else if timed {
+            45
+        } else {
+            2
+        };
         for i in 0..count {
             if s.has_custom_background {
                 r.set_background_image(Some(&walls[i % 2]));
