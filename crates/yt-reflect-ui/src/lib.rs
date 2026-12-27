@@ -607,6 +607,10 @@ impl Default for AppBackgroundConfig {
 pub enum PlayerLayout {
     #[default]
     Squared,
+    ReflectModern,
+    ReflectGlass,
+    ReflectPulse,
+    AppleMusic,
     AppleMusicV2,
     Hero,
     Vinyl,
@@ -614,8 +618,12 @@ pub enum PlayerLayout {
 }
 
 impl PlayerLayout {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::Squared,
+        Self::ReflectModern,
+        Self::ReflectGlass,
+        Self::ReflectPulse,
+        Self::AppleMusic,
         Self::AppleMusicV2,
         Self::Hero,
         Self::Vinyl,
@@ -624,12 +632,35 @@ impl PlayerLayout {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Squared => "Square Artwork",
-            Self::AppleMusicV2 => "Apple Music V2",
+            Self::Squared => "Reflect Classic",
+            Self::ReflectModern => "Reflect Modern",
+            Self::ReflectGlass => "Reflect Glass",
+            Self::ReflectPulse => "Reflect Pulse",
+            Self::AppleMusic => "Apple Music",
+            Self::AppleMusicV2 => "Large Artwork",
             Self::Hero => "Full Bleed",
             Self::Vinyl => "Vinyl Disc",
             Self::Compact => "Compact",
         }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Squared => "Artwork above the controls",
+            Self::ReflectModern => "Artwork melting into the page",
+            Self::ReflectGlass => "One big pane of liquid glass",
+            Self::ReflectPulse => "Moves with the music",
+            Self::AppleMusic => "Live lyrics beside the song",
+            Self::AppleMusicV2 => "Bigger artwork, same controls",
+            Self::Hero => "Artwork fills the window",
+            Self::Vinyl => "A spinning record",
+            Self::Compact => "A small card",
+        }
+    }
+
+    /// Whether it draws the frequency bands of the music.
+    pub fn shows_spectrum(self) -> bool {
+        matches!(self, Self::ReflectGlass | Self::ReflectPulse)
     }
 }
 
@@ -961,6 +992,9 @@ pub enum Icon {
     Trash = 42,
     Expand = 43,
     User = 44,
+    Dislike = 45,
+    Layout = 46,
+    Hide = 47,
 }
 
 impl Icon {
@@ -1025,6 +1059,16 @@ pub(crate) enum Element {
         radius: f32,
         fallback: Option<TextureId>,
         opacity: f32,
+        /// How much of the right side, or of the bottom when negative, dissolves.
+        fade: f32,
+        /// Radians clockwise. The bounds do not turn, so only a disc looks right.
+        angle: f32,
+    },
+    Bar {
+        from: [f32; 2],
+        to: [f32; 2],
+        thickness: f32,
+        ink: Color,
     },
     Wallpaper {
         config: AppBackgroundConfig,
@@ -1036,6 +1080,12 @@ pub(crate) enum Element {
         bounds: Rect,
         radius: f32,
         id: Option<TextureId>,
+        opacity: f32,
+    },
+    /// The colors of the artwork without its shapes, so glass on top stays readable.
+    SoftArtwork {
+        bounds: Rect,
+        fallback: Option<TextureId>,
         opacity: f32,
     },
     Icon {
@@ -1066,6 +1116,8 @@ pub(crate) enum Element {
 pub struct EdgeBlur {
     pub bounds: Rect,
     pub direction: f32,
+    /// For the sideways direction, the part of the width it takes to reach full strength.
+    pub ramp: f32,
     pub strength: f32,
     pub saturation: f32,
     pub tint: Color,
@@ -1123,7 +1175,9 @@ impl Scene {
             .iter()
             .chain(&self.elements)
             .filter_map(|element| match element {
-                Element::Artwork { fallback, .. } => *fallback,
+                Element::Artwork { fallback, .. } | Element::SoftArtwork { fallback, .. } => {
+                    *fallback
+                }
                 Element::Image { id, .. } => *id,
                 _ => None,
             })
@@ -1143,6 +1197,7 @@ impl Scene {
         self.edge_blurs.push(EdgeBlur {
             bounds,
             direction,
+            ramp: 1.0,
             strength,
             saturation: 1.15,
             tint: [0.0, 0.0, 0.0, 0.0],
@@ -1153,7 +1208,32 @@ impl Scene {
         self.edge_blurs.push(EdgeBlur {
             bounds,
             direction: 0.0,
+            ramp: 1.0,
             strength,
+            saturation,
+            tint,
+        });
+    }
+
+    /// Blurs and tints from left to right, at full strength after `ramp` of the width.
+    pub fn melt_right(&mut self, bounds: Rect, ramp: f32, saturation: f32, tint: Color) {
+        self.edge_blurs.push(EdgeBlur {
+            bounds,
+            direction: 2.0,
+            ramp,
+            strength: 1.0,
+            saturation,
+            tint,
+        });
+    }
+
+    /// Blurs and tints from top to bottom.
+    pub fn melt_down(&mut self, bounds: Rect, saturation: f32, tint: Color) {
+        self.edge_blurs.push(EdgeBlur {
+            bounds,
+            direction: -1.0,
+            ramp: 1.0,
+            strength: 1.0,
             saturation,
             tint,
         });
@@ -1214,10 +1294,12 @@ impl Scene {
                 match element {
                     Element::Solid { ink, .. }
                     | Element::Border { ink, .. }
+                    | Element::Bar { ink, .. }
                     | Element::WavyBar { ink, .. }
                     | Element::Icon { ink, .. } => ink[3] *= opacity,
                     Element::Image { opacity: alpha, .. }
                     | Element::Artwork { opacity: alpha, .. }
+                    | Element::SoftArtwork { opacity: alpha, .. }
                     | Element::Wallpaper { opacity: alpha, .. }
                     | Element::Logo { opacity: alpha, .. }
                     | Element::Shadow { alpha, .. } => *alpha *= opacity,
@@ -1275,6 +1357,8 @@ impl Scene {
             radius,
             fallback: None,
             opacity: 1.0,
+            fade: 0.0,
+            angle: 0.0,
         });
     }
 
@@ -1284,6 +1368,42 @@ impl Scene {
             radius,
             fallback,
             opacity: 1.0,
+            fade: 0.0,
+            angle: 0.0,
+        });
+    }
+
+    /// Artwork whose right side, or bottom when `fade` is negative, dissolves into the page.
+    pub fn artwork_fading(&mut self, bounds: Rect, fallback: Option<TextureId>, fade: f32) {
+        self.target_vec().push(Element::Artwork {
+            bounds,
+            radius: 0.0,
+            fallback,
+            opacity: 1.0,
+            fade,
+            angle: 0.0,
+        });
+    }
+
+    /// Artwork on a disc turned by `angle` radians.
+    pub fn artwork_disc(&mut self, bounds: Rect, fallback: Option<TextureId>, angle: f32) {
+        self.target_vec().push(Element::Artwork {
+            bounds,
+            radius: bounds.w * 0.5,
+            fallback,
+            opacity: 1.0,
+            fade: 0.0,
+            angle,
+        });
+    }
+
+    /// A line with round ends, in any direction.
+    pub fn bar(&mut self, from: [f32; 2], to: [f32; 2], thickness: f32, ink: Color) {
+        self.target_vec().push(Element::Bar {
+            from,
+            to,
+            thickness,
+            ink,
         });
     }
 
@@ -1301,6 +1421,14 @@ impl Scene {
             bounds,
             radius,
             id,
+            opacity: 1.0,
+        });
+    }
+
+    pub fn soft_artwork(&mut self, bounds: Rect, fallback: Option<TextureId>) {
+        self.target_vec().push(Element::SoftArtwork {
+            bounds,
+            fallback,
             opacity: 1.0,
         });
     }

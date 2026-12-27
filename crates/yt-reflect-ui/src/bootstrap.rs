@@ -88,7 +88,7 @@ impl Raster<'_> {
                     ink,
                     ..
                 } => self.rect(*bounds, *radius, [ink[0], ink[1], ink[2], ink[3] * 0.25]),
-                Element::Shadow { .. } => {}
+                Element::Shadow { .. } | Element::Bar { .. } => {}
                 Element::Logo { bounds, opacity } => self.draw_logo(*bounds, *opacity),
                 Element::Artwork {
                     bounds,
@@ -108,6 +108,9 @@ impl Raster<'_> {
                     opacity,
                     ..
                 } => self.rect(*bounds, *radius, crate::color(0x1F2430, *opacity)),
+                Element::SoftArtwork {
+                    bounds, opacity, ..
+                } => self.rect(*bounds, 0.0, crate::color(0x1F2430, *opacity)),
                 Element::WavyBar { bounds, ink, .. } => {
                     self.rect(
                         crate::Rect::new(bounds.x, bounds.y + bounds.h * 0.5 - 1.5, bounds.w, 3.0),

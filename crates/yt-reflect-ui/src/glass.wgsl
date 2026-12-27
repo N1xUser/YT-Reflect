@@ -86,6 +86,11 @@ fn up(v: VertexOut) -> @location(0) vec4<f32> {
     return smooth_level(v.uv, u.lighting.x * 0.7);
 }
 
+@fragment
+fn wipe() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
 fn sdf(p: vec2<f32>) -> f32 {
     let top = select(u.radii.x, u.radii.y, p.x >= 0.0);
     let bottom = select(u.radii.w, u.radii.z, p.x >= 0.0);
@@ -108,8 +113,7 @@ fn bevel_width() -> f32 {
     return clamp(u.optics.x, 0.5, max(0.5, half_short_side * 0.85));
 }
 
-fn lens_color(position: vec2<f32>, p: vec2<f32>, d: f32) -> vec3<f32> {
-    let normal = lens_normal(p);
+fn lens_color(position: vec2<f32>, p: vec2<f32>, d: f32, normal: vec2<f32>) -> vec3<f32> {
     let bevel = bevel_width();
     let t = clamp(-d / bevel, 0.0, 1.0);
     let slope = 1.0 - smoothstep(0.0, 1.0, t);
@@ -143,14 +147,17 @@ fn glass(v: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
     let d_in = min(d, -0.001);
-    let normal = lens_normal(p);
     let bevel = bevel_width();
     let t = clamp(-d_in / bevel, 0.0, 1.0);
     let slope = 1.0 - smoothstep(0.0, 1.0, t);
+    var normal = vec2<f32>(0.0);
+    if (t < 1.0 || -d < 1.5 * max(u.extra.y, 0.65)) {
+        normal = lens_normal(p);
+    }
     let samples = select(1u, u32(u.lighting.x), d_in > -bevel - 1.0);
     var c = vec3<f32>(0.0);
     if (samples <= 1u) {
-        c = lens_color(position, p, d_in);
+        c = lens_color(position, p, d_in, normal);
     } else {
         var weight = 0.0;
         for (var i = 0u; i < samples; i++) {
@@ -160,7 +167,7 @@ fn glass(v: VertexOut) -> @location(0) vec4<f32> {
             }
             let offset = ((vec2<f32>(f32(i), f32(row)) + 0.5) / f32(samples) - 0.5) * pixel;
             let sub_d = min(sdf(p + offset), -0.001);
-            c += lens_color(position + offset, p + offset, sub_d);
+            c += lens_color(position + offset, p + offset, sub_d, lens_normal(p + offset));
             weight += 1.0;
         }
         c /= max(weight, 1e-5);
@@ -202,8 +209,11 @@ fn glass_composite(v: VertexOut) -> @location(0) vec4<f32> {
     }
     let sampled = textureSampleLevel(scene, bilinear, clamp(v.uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0);
     let base_rgb = sampled.rgb / max(sampled.a, 0.001);
-    let normal = lens_normal(p);
     let rim_w = max(u.extra.y, 0.65);
+    if (-d > max(1.5 * rim_w, aa)) {
+        return vec4<f32>(clamp(base_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0) * u.highlight_rgb.a;
+    }
+    let normal = lens_normal(p);
     let rim_line = 1.0 - smoothstep(0.0, rim_w, abs(d + rim_w * 0.45));
     let rim_dir = 0.16
         + 0.68 * max(dot(normal, u.lighting.zw), 0.0)
@@ -219,7 +229,10 @@ fn edge_blur(v: VertexOut) -> @location(0) vec4<f32> {
     let uv = clamp((v.position.xy - u.source.xy) / u.source.zw, vec2<f32>(0.001), vec2<f32>(0.999));
     let local_y = clamp((v.position.y - u.rect.y) / max(u.rect.w, 1.0), 0.0, 1.0);
     var fade = 1.0;
-    if (u.extra.w > 0.5) {
+    if (u.extra.w > 1.5) {
+        let local_x = clamp((v.position.x - u.rect.x) / max(u.rect.z * u.extra.y, 1.0), 0.0, 1.0);
+        fade = smoothstep(0.0, 1.0, local_x);
+    } else if (u.extra.w > 0.5) {
         fade = 1.0 - smoothstep(0.0, 1.0, local_y);
     } else if (u.extra.w < -0.5) {
         fade = smoothstep(0.0, 1.0, local_y);

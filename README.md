@@ -19,7 +19,11 @@ Instead of wrapping a web page in a heavy browser, Youtube Reflect renders its e
 
 - **Smooth Launch Experience**: Opens with a clean centered logo splash screen that fades smoothly into your music feed.
 - **Full YouTube Music Browsing**: Explore Home recommendations, mood filters (`Relax`, `Energize`, `Focus`, `Workout`, and more), Radio mixes, Moods & Genres, and rich live Search that combines songs, videos, artists, albums, and playlists in parallel.
-- **Immersive Now Playing**: Switch between five customizable player layouts (`Square Artwork`, `Apple Music V2`, `Full Bleed`, `Vinyl Disc`, and `Compact`), enjoy blurred artwork backdrops, and follow along with synced lyrics.
+- **Immersive Now Playing**: Switch between nine player layouts from the button in the top right corner: `Reflect Classic`, `Reflect Modern`, `Reflect Glass` and `Reflect Pulse` (both move with the music), `Apple Music` (live lyrics beside the song), `Large Artwork`, `Full Bleed`, `Vinyl Disc`, and `Compact`.
+- **Steady Streaming**: Songs are buffered whole and the next one is prepared ahead of time. When a stream expires, its address is renewed in the same format and at the same byte, without changing quality or volume.
+- **Downloads**: Download songs, albums, and playlists from their menu or page. They appear in **Downloaded** and play from the disk.
+- **Your Queue, Your Rules**: Shuffle, repeat, autoplay of similar songs, a sleep timer, and a queue that is restored the next time you open the app.
+- **Recommendations You Control**: Like or dislike songs, remove songs from your own playlists, choose **Do not recommend this** on any card, or hide all recommended albums in **Settings > Player & Lyrics**.
 - **Customizable Liquid Glass Look**: Fine-tune blur radius, refraction, vibrancy, tint opacity, rim thickness, frost grain, and background modes in real time with a live preview.
 - **Built-In Sound Shaping**: Adjust a 10-band equalizer with instant presets (`Flat`, `Bass`, `Vocal`, `Treble`), enable real-time **Audio Normalization (-14 LUFS)** with BS.1770 K-weighted loudness metering and soft true-peak limiting, or switch to the **Dolby Atmos Spatial Audio** engine powered by **JOCForge** (`jocforge-domain`) with 7 authentic Dolby Atmos profiles (`Dynamic`, `Music (Balanced)`, `Music (Warm)`, `Music (Detailed)`, `Movie`, `Game`, `Voice`) that automatically take over from the manual 10-band EQ when active. Includes a **perceptual logarithmic volume curve** (-40 dB taper), dedicated audio output device selection, gapless playback or crossfade, and streaming quality controls.
 - **Discord Integration**: Toggle native **Discord Rich Presence** (`Listening` status with track title, artist, album artwork, live timestamps, and YouTube Music link) directly from **Settings > Discord**, and enable **Disable music during Discord streams** to automatically mute music when a Discord screen share or Go Live stream is detected (plus output device routing for private listening while streaming).
@@ -37,6 +41,8 @@ Live radio and video import require FFmpeg on your PATH or `ffmpeg.exe` beside t
 ## Graphics
 
 Choose **Settings > Graphics** to adjust anti-aliasing for Liquid Glass. The default is 4x. Select 8x or 16x for smoother refraction around curved edges, or Off for lower GPU usage. The wallpaper uses a two-pass Gaussian blur.
+
+**Maximum frame rate** limits the interface to between 30 and 300 FPS. **Monitor** follows the refresh rate of your screen. Rates above it need a graphics driver that can present without waiting for the screen.
 
 Launching the app again on Windows restores the running window from the system tray.
 
@@ -107,7 +113,7 @@ Expand the floating bottom dock into a full-screen Now Playing view with blurred
 
 ### Settings: Liquid Glass, Player & 10-Band Equalizer
 
-Personalize every visual and audio detail from the 5-tab Settings panel, complete with a live Liquid Glass preview bar, Now Playing layout switcher, and real-time 10-band frequency controls.
+Personalize every visual and audio detail from the Settings panel, complete with a live Liquid Glass preview bar, Now Playing layout switcher, and real-time 10-band frequency controls.
 
 <p align="center">
   <img src="docs/screenshots/09_settings_glass.png" alt="Liquid Glass Settings" width="90%" />
@@ -143,6 +149,8 @@ Personalize every visual and audio detail from the 5-tab Settings panel, complet
 | `Up` / `Down` | Volume up or down 5% |
 | `M` | Mute or unmute |
 | `S` | Toggle shuffle |
+| `R` | Change the repeat mode |
+| `F` / `D` | Like or dislike the current song |
 | `N` | Toggle full-screen Now Playing view |
 | `Q` / `L` / `E` | Toggle Queue, Synced Lyrics, or Equalizer drawer |
 | `Ctrl+O` / `Ctrl+Shift+O` | Open local audio files or scan a local folder (drag-and-drop also supported) |
@@ -178,7 +186,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 The Cargo workspace is organized into four crates with clear ownership boundaries:
 
 - **`crates/yt-reflect-domain`**: Pure domain models and thread-safe YouTube Music InnerTube client (`InnertubeClient`), Google Account authentication (`AuthSession`, `AccountInfo`, RFC 3174 SHA-1 `SAPISIDHASH` headers, `X-Goog-PageId` / `onBehalfOfUser`), complete catalog parsers (Home + mood chips + continuations, Quick Picks, Radio, Explore, Moods and Genres, Charts, Search + continuations, Artist, Album, Playlist, Library, Listening History, Related, Next/Automix), authenticated write actions (`like_video`, `like_playlist`, `subscribe_channel`, `create_playlist`, `add_to_playlist`, `remove_from_playlist`, `delete_playlist`, `register_playback_history`), direct YouTube `/player` audio stream resolution (`VISIONOS`, `IOS_PRODUCER`, plus `WEB_REMIX`, `IOS`, `ANDROID_VR`, `TVHTML5`, `ANDROID` fallback) with quality selection and two-point range probing, LRCLIB and YouTube Music lyrics resolution, 10-band equalizer presets, and queue repeat logic.
-- **`crates/yt-reflect-audio`**: Real-time cross-platform audio engine (WASAPI on Windows, ALSA/PulseAudio/PipeWire on Linux via `cpal`), 512 KiB / 1 MiB HTTP Range chunked streaming (`&range=start-end` with `clen` length fallback) backed by a 32-slab LRU cache (`StreamSource`, `HttpMediaSource`), pure-Rust Opus decoding (`OpusTrackDecoder`) plus Symphonia decoding (AAC, MP4, WebM, FLAC, ALAC, MP3, Vorbis, WAV), dual-deck gapless/crossfade transitions, 10-band biquad equalizer, and live telemetry (`Snapshot::format_badge`).
+- **`crates/yt-reflect-audio`**: Real-time cross-platform audio engine (WASAPI on Windows, ALSA/PulseAudio/PipeWire on Linux via `cpal`), 128 KiB HTTP Range chunked streaming (`&range=start-end` with `clen` length fallback) that reads up to 192 chunks ahead and caches up to 256 (`StreamSource`, `HttpMediaSource`), pure-Rust Opus decoding (`OpusTrackDecoder`) plus Symphonia decoding (AAC, MP4, WebM, FLAC, ALAC, MP3, Vorbis, WAV), dual-deck gapless/crossfade transitions, 10-band biquad equalizer, and live telemetry (`Snapshot::format_badge`).
 - **`crates/yt-reflect-ui`**: Hardware-accelerated `wgpu` optical Liquid Glass renderer (`scene.wgsl`, `glass.wgsl`), CPU first-frame bootstrap rasterizer (`bootstrap.rs` with full `TextAlign` support), spring animation system (`spring.rs`), and desktop UI composer (`yt_reflect_ui::ui::compose_ui`).
 - **`apps/yt-reflect-desktop`**: Native `winit` desktop shell integrating `yt-reflect-domain`, `yt-reflect-audio`, `yt-reflect-ui`, and OS media controls (`souvlaki` SMTC on Windows, MPRIS on Linux):
   - `src/main.rs`: Event loop, window lifecycle, startup splash trigger, back/forward navigation history, context menus, Add-to-Playlist modal, 1:1 slider drag tracking, smooth spring scrolling, infinite-scroll continuation loading, 403/login-required stream auto-retry, on-demand thumbnail recovery, custom background image loader, and CLI smoke tests.
@@ -195,11 +203,13 @@ The Cargo workspace is organized into four crates with clear ownership boundarie
 
 ### Technical Highlights
 
-- **Enriched All Search & Fast Long-Track Streaming**: `SearchFilter::All` runs `Summary`, `Songs`, `Videos`, and `Playlists` queries in parallel via `std::thread::scope`, deduplicating results and preserving pagination tokens. Stream resolution probes two byte ranges in parallel, and `HttpMediaSource` uses 256 KiB chunks (64-slab LRU cache) with fast-start MP4 probing (`is_seekable = false` during `IsoMp4Reader::try_new`, re-enabled immediately after probe) so hour-long tracks start immediately without scanning the full file.
+- **Enriched All Search & Fast Long-Track Streaming**: `SearchFilter::All` runs `Summary`, `Songs`, `Videos`, and `Playlists` queries in parallel via `std::thread::scope`, deduplicating results and preserving pagination tokens. Stream resolution probes two byte ranges in parallel, and `HttpMediaSource` uses fast-start MP4 probing (`is_seekable = false` during `IsoMp4Reader::try_new`, re-enabled immediately after probe) so hour-long tracks start immediately without scanning the full file.
 - **Startup Logo Splash & Fade-Out**: `UiAnimState::trigger_startup_splash` runs a 1.25-second launch sequence (`SPLASH_DURATION = 1.25`) rendered on `Layer::Overlay` from the very first `Bootstrap` frame through `wgpu` handoff. The centered `Youtube Reflect` logo and bold wordmark ease in (scale `0.90 -> 1.0`), hold cleanly, and transition out with a smoothstep fade (`0.70s -> 1.25s`, subtle scale `1.0 -> 1.08`) while blocking accidental pointer hits until the UI is revealed.
 - **Layered Liquid Glass Optical Pipeline**: Renders `Layer::Base` offscreen over a configurable background (`Solid`, `ArtworkGlass`, or `CustomImage`), runs a variable-spread 5-stage Dual-Kawase blur pyramid, and composites physical glass surfaces (curved-bevel SDF dome refraction, RGB chromatic aberration, Fresnel catchlights, configurable rim thickness, tint opacity, vibrancy, frost grain, opt-in top/bottom soft edge blur, traveling spring-animated hover lens, and flush left sidebar).
-- **On-Demand GPU Thumbnail & Multi-Script Glyph Atlases**: 4096x4096 (256-slot) thumbnail atlas with GPU-driven missing-slot detection (`ensure_visible`) and frame-budgeted uploads (max 2 uploads / 1.5 ms per frame), paired with a 4096x4096 padded glyph atlas supporting lazy-loaded multi-script fallback fonts and Unicode normalization.
-- **Cinema Lyrics Normalized 2D Gaussian Blur**: Inactive lyric lines expand each glyph quad by `2.5 * sigma`, clamp bilinear sampling inside each glyph's atlas sub-rect (`uv_clip`) to avoid bleed, and apply a normalized 5x5 2D Gaussian filter scaled to physical DPI while keeping the active line sharp.
+- **On-Demand GPU Thumbnail & Multi-Script Glyph Atlases**: Thumbnail atlas with 256 slots, stored in pages that are added on demand, with GPU-driven missing-slot detection (`ensure_visible`) and frame-budgeted uploads (max 2 uploads / 1.5 ms per frame), paired with a padded R8 glyph atlas of up to four 2048x2048 pages supporting lazy-loaded multi-script fallback fonts and Unicode normalization.
+- **Cinema Lyrics Gaussian Blur**: The blurred mask of each glyph of the inactive lines is computed once, at physical DPI and 16-bit precision, and kept in the glyph atlas, so scrolling lyrics cost one draw of the text instead of a filter per pixel. The active line stays sharp.
+- **Damage-Based Repainting**: The renderer compares each frame with the previous one and repaints only the changed area of the backdrop, blur pyramid, scaled glass and final image, widened by the reach of the blur and the lens. An idle window presents nothing.
+- **Graphics Fallbacks**: Hardware adapters are tried before software ones, in the order DirectX 12, Vulkan and OpenGL. `WGPU_BACKEND` restricts the choice.
 - **Responsive Multi-Column Grids & Identity-Based Queues**: Card grids scale column counts dynamically (`adaptive_columns`, up to 10 columns) with window width; `Recently Played` and `Liked Songs` build queues by track ID identity (`track_position`) and stay frozen while browsing.
 - **Optional Video Mode**: Disabled by default (`PlayerConfig::video_enabled = false`) and toggled in `Settings -> Player & Lyrics`.
 
@@ -209,7 +219,7 @@ The Cargo workspace is organized into four crates with clear ownership boundarie
 - `yt-reflect-desktop --ephemeral` starts with an in-memory profile without reading or writing `settings.json`.
 - `yt-reflect-desktop --collapsed` starts with the left sidebar collapsed into icon-rail mode.
 - `yt-reflect-desktop --route home|radio|library|explore|search|nowplaying|settings` opens a specific route on startup.
-- `yt-reflect-desktop --settings-tab account|glass|background|player|equalizer` selects a specific Settings sub-tab on startup.
+- `yt-reflect-desktop --settings-tab account|glass|graphics|background|player|equalizer|discord|debug` selects a specific Settings sub-tab on startup.
 - `yt-reflect-desktop --search "QUERY"` opens the Search tab and runs a live search on startup.
 - `yt-reflect-desktop --play VIDEO_ID` resolves and streams a YouTube track immediately on startup.
 - `yt-reflect-desktop [FILES...]` adds local audio files and starts playback in Now Playing.

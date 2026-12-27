@@ -31,10 +31,13 @@ pub struct QueueItem {
     pub artist: String,
     pub artist_id: Option<String>,
     pub album: String,
+    pub album_id: Option<String>,
     pub duration_secs: Option<u64>,
     pub thumbnail_url: Option<String>,
     pub explicit: bool,
     pub is_video: bool,
+    /// Place in the queue before it was shuffled.
+    pub order: u64,
 }
 
 pub fn track_position(items: &[QueueItem], id: &str, index: usize) -> Option<usize> {
@@ -56,10 +59,33 @@ impl QueueItem {
             artist: String::new(),
             artist_id: None,
             album: String::new(),
+            album_id: None,
             duration_secs: None,
             thumbnail_url: None,
             explicit: false,
             is_video: false,
+            order: 0,
+        }
+    }
+
+    /// A song known only by its id. The rest arrives with its radio.
+    pub fn from_video_id(video_id: &str) -> Self {
+        Self {
+            id: video_id.to_owned(),
+            source: TrackSource::YouTube {
+                video_id: video_id.to_owned(),
+                playlist_id: None,
+            },
+            title: String::from("Loading track..."),
+            artist: String::new(),
+            artist_id: None,
+            album: String::new(),
+            album_id: None,
+            duration_secs: None,
+            thumbnail_url: Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")),
+            explicit: false,
+            is_video: false,
+            order: 0,
         }
     }
 
@@ -81,14 +107,19 @@ impl QueueItem {
             artist,
             artist_id,
             album,
+            album_id: track.album.as_ref().map(|a| a.id.clone()),
             duration_secs: track.duration_secs,
-            thumbnail_url: track.thumbnail_url.clone(),
+            thumbnail_url: track_thumb_url(track),
             explicit: track.explicit,
             is_video: track.is_video,
+            order: 0,
         }
     }
 
     pub fn from_saved(saved: &SavedTrack) -> Self {
+        if let Some(path) = saved.id.strip_prefix("local:") {
+            return Self::from_local(PathBuf::from(path));
+        }
         Self {
             id: saved.id.clone(),
             source: TrackSource::YouTube {
@@ -99,10 +130,12 @@ impl QueueItem {
             artist: saved.artist.clone(),
             artist_id: saved.artist_id.clone(),
             album: saved.album.clone(),
+            album_id: saved.album_id.clone(),
             duration_secs: saved.duration_secs,
             thumbnail_url: saved.thumbnail_url.clone(),
             explicit: saved.explicit,
             is_video: saved.is_video,
+            order: 0,
         }
     }
 
@@ -114,6 +147,7 @@ impl QueueItem {
                 artist: self.artist.clone(),
                 artist_id: self.artist_id.clone(),
                 album: self.album.clone(),
+                album_id: self.album_id.clone(),
                 duration_secs: self.duration_secs,
                 thumbnail_url: self.thumbnail_url.clone(),
                 explicit: self.explicit,
@@ -121,6 +155,15 @@ impl QueueItem {
             }),
             TrackSource::Local(_) => None,
         }
+    }
+
+    /// Like `to_saved`, but local files are included to restore the last queue.
+    pub fn to_session(&self) -> SavedTrack {
+        self.to_saved().unwrap_or_else(|| SavedTrack {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            ..Default::default()
+        })
     }
 
     pub fn to_ui_track(&self, artwork: &mut ArtworkCache) -> UiTrack {
@@ -138,15 +181,50 @@ impl QueueItem {
     }
 }
 
+/// The queue is always stored in playing order. Shuffling reorders it, so what is shown next is
+/// what plays next, and going back returns to what was heard.
 #[derive(Default)]
 pub struct PlayQueue {
     pub items: Vec<QueueItem>,
     pub current: Option<usize>,
     pub repeat: Repeat,
-    pub shuffle: bool,
+    shuffle: bool,
+    /// Changes whenever another list replaces this one.
+    pub serial: u64,
+    last_order: u64,
+}
+
+pub fn random_below(limit: usize) -> usize {
+    let random = getrandom::u64().unwrap_or_else(|_| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |time| u64::from(time.subsec_nanos()))
+    });
+    (random % limit.max(1) as u64) as usize
+}
+
+fn shuffle_items(items: &mut [QueueItem]) {
+    for last in (1..items.len()).rev() {
+        items.swap(last, random_below(last + 1));
+    }
 }
 
 impl PlayQueue {
+    pub fn new(repeat: Repeat, shuffle: bool) -> Self {
+        Self {
+            repeat,
+            shuffle,
+            ..Default::default()
+        }
+    }
+
+    /// Brings back a saved queue in the order it had, even if it was shuffled.
+    pub fn restore(&mut self, items: Vec<QueueItem>, current: usize) {
+        let shuffle = std::mem::take(&mut self.shuffle);
+        self.set_items(items, current);
+        self.shuffle = shuffle;
+    }
+
     pub fn current_item(&self) -> Option<&QueueItem> {
         self.current.and_then(|idx| self.items.get(idx))
     }
@@ -157,24 +235,119 @@ impl PlayQueue {
         }
         let idx = start_index.min(items.len() - 1);
         self.items = items;
+        self.serial += 1;
+        self.last_order = 0;
+        self.number_from(0);
         self.current = Some(idx);
-        Some(idx)
+        if self.shuffle {
+            self.apply_shuffle();
+        }
+        self.current
+    }
+
+    fn number_from(&mut self, first: usize) {
+        for item in &mut self.items[first..] {
+            self.last_order += 1;
+            item.order = self.last_order;
+        }
+    }
+
+    pub fn shuffled(&self) -> bool {
+        self.shuffle
+    }
+
+    pub fn set_shuffle(&mut self, shuffle: bool) {
+        if self.shuffle == shuffle {
+            return;
+        }
+        self.shuffle = shuffle;
+        if shuffle {
+            self.apply_shuffle();
+        } else {
+            let playing = self
+                .current_item()
+                .map(|item| (item.order, item.id.clone()));
+            self.items.sort_by_key(|item| item.order);
+            self.current = playing.and_then(|(order, id)| {
+                self.items
+                    .iter()
+                    .position(|item| item.order == order && item.id == id)
+            });
+        }
+    }
+
+    /// The current song goes first and everything else follows in random order.
+    fn apply_shuffle(&mut self) {
+        let Some(current) = self.current.filter(|&index| index < self.items.len()) else {
+            return;
+        };
+        self.items.swap(0, current);
+        self.current = Some(0);
+        shuffle_items(&mut self.items[1..]);
+    }
+
+    pub fn remove(&mut self, index: usize) -> bool {
+        if index >= self.items.len() || self.current == Some(index) {
+            return false;
+        }
+        self.items.remove(index);
+        if let Some(current) = &mut self.current
+            && *current > index
+        {
+            *current -= 1;
+        }
+        true
+    }
+
+    pub fn clear_upcoming(&mut self) {
+        if let Some(current) = self.current {
+            self.items.truncate(current + 1);
+        }
+    }
+
+    pub fn upcoming(&self) -> usize {
+        self.current
+            .map_or(0, |current| self.items.len().saturating_sub(current + 1))
     }
 
     pub fn append_unique(&mut self, more: Vec<QueueItem>) {
-        for item in more {
-            if !self.items.iter().any(|existing| existing.id == item.id) {
-                self.items.push(item);
-            }
+        let mut known: std::collections::HashSet<String> =
+            self.items.iter().map(|item| item.id.clone()).collect();
+        let more = more
+            .into_iter()
+            .filter(|item| known.insert(item.id.clone()))
+            .collect();
+        self.append(more);
+    }
+
+    pub fn append(&mut self, more: Vec<QueueItem>) {
+        let first = self.items.len();
+        self.items.extend(more);
+        self.number_from(first);
+        if self.shuffle {
+            let unheard = self.current.map_or(0, |current| current + 1);
+            shuffle_items(&mut self.items[unheard..]);
+        }
+        if self.current.is_none() && !self.items.is_empty() {
+            self.current = Some(0);
         }
     }
 
-    pub fn insert_next(&mut self, item: QueueItem) {
+    pub fn insert_all_next(&mut self, items: Vec<QueueItem>) {
+        for item in items.into_iter().rev() {
+            self.insert_next(item);
+        }
+    }
+
+    pub fn insert_next(&mut self, mut item: QueueItem) {
         if self.items.is_empty() {
-            self.items.push(item);
-            self.current = Some(0);
+            self.append(vec![item]);
             return;
         }
+        // Sorting is stable, so it stays right behind the current song without shuffle.
+        item.order = self
+            .current_item()
+            .map_or(self.last_order, |item| item.order);
         let pos = self
             .current
             .map(|c| (c + 1).min(self.items.len()))
@@ -183,7 +356,9 @@ impl PlayQueue {
     }
 
     pub fn append_one(&mut self, item: QueueItem) {
+        let first = self.items.len();
         self.items.push(item);
+        self.number_from(first);
         if self.current.is_none() {
             self.current = Some(0);
         }
@@ -197,6 +372,7 @@ impl PlayQueue {
         for path in paths {
             self.items.push(QueueItem::from_local(path));
         }
+        self.number_from(first);
         if self.current.is_none() {
             self.current = Some(first);
         }
@@ -224,11 +400,6 @@ impl PlayQueue {
         let cur = self.current?;
         if automatic && self.repeat == Repeat::One {
             return Some(cur);
-        }
-        if self.shuffle && self.items.len() > 1 {
-            let step = (cur.wrapping_mul(31).wrapping_add(7)) % (self.items.len() - 1);
-            let candidate = if step >= cur { step + 1 } else { step };
-            return Some(candidate % self.items.len());
         }
         if cur + 1 < self.items.len() {
             Some(cur + 1)
@@ -437,6 +608,7 @@ pub fn album_to_ui(page: &AlbumPage, artwork: &mut ArtworkCache) -> UiCollection
         },
         year: page.album.year.map(|y| y.to_string()),
         description: page.description.clone(),
+        kind: UiItemKind::Album,
         image: artwork.request_thumb(page.album.thumbnail_url.as_deref()),
         tracks: page.songs.iter().map(|t| track_to_ui(t, artwork)).collect(),
     }
@@ -453,6 +625,7 @@ pub fn playlist_to_ui(page: &PlaylistPage, artwork: &mut ArtworkCache) -> UiColl
             .unwrap_or_else(|| String::from("Playlist")),
         year: page.playlist.song_count.clone(),
         description: None,
+        kind: UiItemKind::Playlist,
         image: artwork.request_thumb(page.playlist.thumbnail_url.as_deref()),
         tracks: page.songs.iter().map(|t| track_to_ui(t, artwork)).collect(),
     }
@@ -509,11 +682,65 @@ mod tests {
             artist: String::new(),
             artist_id: None,
             album: String::new(),
+            album_id: None,
             duration_secs: None,
             thumbnail_url: None,
             explicit: false,
             is_video: false,
+            order: 0,
         }
+    }
+
+    fn ids(queue: &PlayQueue) -> Vec<&str> {
+        queue.items.iter().map(|item| item.id.as_str()).collect()
+    }
+
+    #[test]
+    fn shuffle_plays_every_song_once_and_can_be_undone() {
+        let names: Vec<String> = (0..40).map(|i| i.to_string()).collect();
+        let mut queue = PlayQueue::default();
+        queue.set_items(names.iter().map(|id| sample_item(id)).collect(), 12);
+        queue.set_shuffle(true);
+        assert_eq!(queue.current_item().unwrap().id, "12");
+        assert_ne!(ids(&queue)[1..], names[1..]);
+
+        let mut heard = vec![queue.current_item().unwrap().id.clone()];
+        while let Some(next) = queue.next(true) {
+            let before = queue.current;
+            queue.select(next);
+            assert_eq!(queue.previous(), before);
+            heard.push(queue.current_item().unwrap().id.clone());
+        }
+        heard.sort_by_key(|id| id.parse::<u32>().unwrap());
+        assert_eq!(heard, names);
+
+        let last = queue.current_item().unwrap().id.clone();
+        queue.set_shuffle(false);
+        assert_eq!(ids(&queue), names);
+        assert_eq!(queue.current_item().unwrap().id, last);
+    }
+
+    #[test]
+    fn queue_edits_keep_the_current_song() {
+        let mut queue = PlayQueue::default();
+        queue.set_items(["a", "b", "c", "d"].map(sample_item).to_vec(), 1);
+        queue.insert_all_next(vec![sample_item("x"), sample_item("y")]);
+        assert_eq!(ids(&queue), ["a", "b", "x", "y", "c", "d"]);
+        queue.set_shuffle(true);
+        queue.append_unique(vec![sample_item("a"), sample_item("e")]);
+        assert_eq!(queue.items.len(), 7);
+        queue.set_shuffle(false);
+        assert_eq!(ids(&queue)[..2], ["a", "b"]);
+        assert_eq!(ids(&queue)[4..], ["c", "d", "e"]);
+        assert!(!queue.remove(1), "the current song stays");
+        assert!(queue.remove(0));
+        assert_eq!(queue.current_item().unwrap().id, "b");
+        assert_eq!(queue.upcoming(), 5);
+        queue.clear_upcoming();
+        assert_eq!(ids(&queue), ["b"]);
+        assert_eq!(queue.next(true), None);
+        queue.repeat = Repeat::One;
+        assert_eq!((queue.next(true), queue.next(false)), (Some(0), None));
     }
 
     #[test]

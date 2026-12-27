@@ -318,6 +318,7 @@ pub struct ResolvedAudioStream {
     pub initial_bytes: Vec<u8>,
     pub video_id: String,
     pub url: String,
+    pub itag: u32,
     pub mime_type: String,
     pub codec: AudioCodec,
     pub bitrate_bps: u32,
@@ -334,6 +335,15 @@ pub struct ResolvedAudioStream {
 }
 
 impl ResolvedAudioStream {
+    pub fn is_live(&self) -> bool {
+        self.mime_type == "application/vnd.apple.mpegurl"
+    }
+
+    /// Whether every byte can be fetched, not only the first megabyte.
+    pub fn is_complete(&self) -> bool {
+        self.is_range_readable || self.is_live()
+    }
+
     pub fn sample_rate_khz(&self) -> f32 {
         self.sample_rate_hz as f32 / 1000.0
     }

@@ -10,6 +10,8 @@ use crate::catalog::{
 #[derive(Clone, Debug)]
 pub(crate) struct RawAudioCandidate {
     pub url: String,
+    pub itag: u32,
+    pub loudness_db_x100: Option<i32>,
     pub mime_type: String,
     pub codec: AudioCodec,
     pub bitrate_bps: u32,
@@ -1738,6 +1740,27 @@ pub(crate) fn parse_browse_lyrics(root: &Value) -> Option<String> {
     None
 }
 
+fn decibels_x100(value: &Value) -> Option<i32> {
+    value
+        .as_f64()
+        .filter(|db| db.is_finite())
+        .map(|db| (db * 100.0).round() as i32)
+}
+
+/// `perceptualLoudnessDb` is absolute (LUFS); `loudnessDb` is relative to YouTube's -14 LUFS target.
+pub(crate) fn parse_player_loudness_x100(root: &Value) -> Option<i32> {
+    let config = root.pointer("/playerConfig/audioConfig")?;
+    config
+        .get("loudnessDb")
+        .and_then(decibels_x100)
+        .or_else(|| {
+            config
+                .get("perceptualLoudnessDb")
+                .and_then(decibels_x100)
+                .map(|lufs| lufs + 1400)
+        })
+}
+
 pub(crate) fn parse_player_audio_candidates(
     root: &Value,
 ) -> Result<(Vec<RawAudioCandidate>, Option<u64>), String> {
@@ -1824,6 +1847,8 @@ pub(crate) fn parse_player_audio_candidates(
         });
         candidates.push(RawAudioCandidate {
             url: url.to_owned(),
+            itag: format.get("itag").and_then(Value::as_u64).unwrap_or(0) as u32,
+            loudness_db_x100: format.get("loudnessDb").and_then(decibels_x100),
             mime_type: mime_type.to_owned(),
             codec,
             bitrate_bps,

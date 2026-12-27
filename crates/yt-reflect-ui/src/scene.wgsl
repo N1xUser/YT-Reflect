@@ -17,11 +17,11 @@ struct Vertex {
 }
 
 @group(0) @binding(0) var<uniform> screen: vec4<f32>;
-@group(0) @binding(1) var glyphs: texture_2d<f32>;
+@group(0) @binding(1) var glyphs: texture_2d_array<f32>;
 @group(0) @binding(2) var artwork: texture_2d<f32>;
 @group(0) @binding(3) var linear: sampler;
 @group(0) @binding(4) var background: texture_2d<f32>;
-@group(0) @binding(5) var thumbs: texture_2d<f32>;
+@group(0) @binding(5) var thumbs: texture_2d_array<f32>;
 @group(0) @binding(6) var wallpaper: texture_2d<f32>;
 @group(0) @binding(7) var logo: texture_2d<f32>;
 
@@ -81,6 +81,22 @@ fn sd_heart(p_in: vec2<f32>) -> f32 {
     let t = 0.5 * max(p.x + p.y, 0.0);
     let b = dot(p - vec2<f32>(t, t), p - vec2<f32>(t, t));
     return sqrt(min(a, b)) * sign(p.x - p.y);
+}
+
+// One of the two arrows of the repeat icon. The other one is the same, turned around.
+fn half_loop(p: vec2<f32>) -> f32 {
+    let ring = abs(sd_box(p, vec2<f32>(0.74, 0.46), 0.30)) - 0.075;
+    let line = max(ring, max(p.y - 0.02, p.x - 0.42));
+    let head = sd_triangle(p, vec2<f32>(0.34, -0.78), vec2<f32>(0.76, -0.46), vec2<f32>(0.34, -0.14));
+    return min(line, head);
+}
+
+fn crossing_arrow(p: vec2<f32>) -> f32 {
+    let start = sd_segment(p, vec2<f32>(-0.78, -0.42), vec2<f32>(-0.44, -0.42));
+    let slope = sd_segment(p, vec2<f32>(-0.44, -0.42), vec2<f32>(0.18, 0.42));
+    let end = sd_segment(p, vec2<f32>(0.18, 0.42), vec2<f32>(0.42, 0.42));
+    let head = sd_triangle(p, vec2<f32>(0.40, 0.12), vec2<f32>(0.82, 0.42), vec2<f32>(0.40, 0.72));
+    return min(min(start, min(slope, end)) - 0.075, head);
 }
 
 fn icon_sdf(id: u32, p: vec2<f32>) -> f32 {
@@ -202,9 +218,12 @@ fn icon_sdf(id: u32, p: vec2<f32>) -> f32 {
         let h2 = sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.28, 0.18)) - 0.07;
         return min(ring, min(h1, h2));
     } else if (id == 26u || id == 27u) {
-        let ring = abs(sd_box(p, vec2<f32>(0.58, 0.38), 0.22)) - 0.07;
-        let dot_c = select(1.0, length(p) - 0.14, id == 27u);
-        return min(ring, dot_c);
+        let loop_d = min(half_loop(p), half_loop(-p));
+        let one = min(
+            sd_segment(p, vec2<f32>(0.04, -0.17), vec2<f32>(0.04, 0.19)),
+            sd_segment(p, vec2<f32>(0.04, -0.17), vec2<f32>(-0.09, -0.08))
+        ) - 0.06;
+        return min(loop_d, select(1.0, one, id == 27u));
     } else if (id == 28u) {
         let b1 = sd_box(p - vec2<f32>(-0.46, 0.14), vec2<f32>(0.11, 0.48), 0.08);
         let b2 = sd_box(p - vec2<f32>(0.0, -0.06), vec2<f32>(0.11, 0.66), 0.08);
@@ -232,11 +251,9 @@ fn icon_sdf(id: u32, p: vec2<f32>) -> f32 {
         let div = sd_box(p - vec2<f32>(-0.22, 0.0), vec2<f32>(0.055, 0.50), 0.03);
         return min(frame, div);
     } else if (id == 34u) {
-        let s1 = sd_segment(p, vec2<f32>(-0.56, -0.34), vec2<f32>(0.56, 0.34)) - 0.075;
-        let s2 = sd_segment(p, vec2<f32>(-0.56, 0.34), vec2<f32>(0.56, -0.34)) - 0.075;
-        let a1 = sd_triangle(p, vec2<f32>(0.36, -0.52), vec2<f32>(0.72, -0.34), vec2<f32>(0.36, -0.16));
-        let a2 = sd_triangle(p, vec2<f32>(0.36, 0.16), vec2<f32>(0.72, 0.34), vec2<f32>(0.36, 0.52));
-        return min(min(s1, s2), min(a1, a2));
+        let down = crossing_arrow(p);
+        let up = crossing_arrow(vec2<f32>(p.x, -p.y));
+        return min(down, max(up, 0.10 - down));
     } else if (id == 35u) {
         let cap = sd_box(p - vec2<f32>(0.0, -0.20), vec2<f32>(0.24, 0.38), 0.24);
         let arc = max(sd_ring(p - vec2<f32>(0.0, -0.04), 0.44, 0.065), -p.y);
@@ -288,27 +305,35 @@ fn icon_sdf(id: u32, p: vec2<f32>) -> f32 {
         let head = length(p - vec2<f32>(0.0, -0.26)) - 0.26;
         let body = sd_box(p - vec2<f32>(0.0, 0.38), vec2<f32>(0.44, 0.26), 0.20);
         return min(head, body);
+    } else if (id == 45u) {
+        let cuff = sd_box(p - vec2<f32>(-0.60, -0.22), vec2<f32>(0.13, 0.40), 0.06);
+        let hand = sd_box(p - vec2<f32>(0.18, -0.22), vec2<f32>(0.52, 0.40), 0.16);
+        let thumb = sd_segment(p, vec2<f32>(0.0, 0.10), vec2<f32>(0.16, 0.60)) - 0.17;
+        return min(cuff, min(hand, thumb));
+    } else if (id == 46u) {
+        let frame = abs(sd_box(p, vec2<f32>(0.70, 0.54), 0.16)) - 0.065;
+        let art = sd_box(p - vec2<f32>(-0.28, 0.0), vec2<f32>(0.22, 0.24), 0.06);
+        let line1 = sd_box(p - vec2<f32>(0.30, -0.12), vec2<f32>(0.20, 0.055), 0.04);
+        let line2 = sd_box(p - vec2<f32>(0.24, 0.12), vec2<f32>(0.14, 0.055), 0.04);
+        return min(min(frame, art), min(line1, line2));
+    } else if (id == 47u) {
+        let lens = max(length(p - vec2<f32>(0.0, 0.52)) - 0.92, length(p + vec2<f32>(0.0, 0.52)) - 0.92);
+        let eye = min(abs(lens) - 0.065, length(p) - 0.19);
+        let gap = sd_segment(p, vec2<f32>(-0.58, -0.62), vec2<f32>(0.58, 0.62));
+        return min(max(eye, 0.15 - gap), gap - 0.065);
     }
     return 1.0;
 }
 
-fn sample_glyph_bounded(
-    p: vec2<f32>,
-    cmin: vec2<f32>,
-    cmax: vec2<f32>,
-    inv_size: vec2<f32>,
-) -> f32 {
-    let pad = inv_size * 0.5;
-    let inside_min = smoothstep(cmin - pad, cmin + pad, p);
-    let inside_max = 1.0 - smoothstep(cmax - pad, cmax + pad, p);
-    let in_bounds = inside_min.x * inside_min.y * inside_max.x * inside_max.y;
-    if (in_bounds <= 0.0) {
-        return 0.0;
+// Positive amounts dissolve the right side of a picture, negative ones the bottom.
+fn picture_fade(v: Vertex) -> f32 {
+    let amount = v.style.w;
+    if (amount == 0.0) {
+        return 1.0;
     }
-    let safe_min = cmin + pad;
-    let safe_max = max(safe_min, cmax - pad);
-    let safe_p = clamp(p, safe_min, safe_max);
-    return textureSampleLevel(glyphs, linear, safe_p, 0.0).r * in_bounds;
+    let at = v.local / max(v.size, vec2<f32>(1.0));
+    let along = select(at.y, at.x, amount > 0.0);
+    return 1.0 - smoothstep(1.0 - abs(amount), 1.0, along);
 }
 
 @vertex
@@ -328,10 +353,21 @@ fn rectangle(
         vec2<f32>(1.0, 0.0),
         vec2<f32>(1.0, 1.0)
     )[id];
-    let local = k * bounds.zw;
+    var part = k;
+    if (u32(round(style.y)) == 7u) {
+        part = mix(uv_clip.xy, uv_clip.zw, k);
+    }
+    let local = part * bounds.zw;
     let px = local + bounds.xy;
     let ndc = px / screen.xy * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
-    return Vertex(vec4<f32>(ndc, 0.0, 1.0), k * uv.zw + uv.xy, local, bounds.zw, color, style, uv_clip);
+    var at = k;
+    if (u32(round(style.y)) == 2u && style.z != 0.0) {
+        let c = cos(style.z);
+        let s = sin(style.z);
+        let p = k - vec2<f32>(0.5);
+        at = vec2<f32>(p.x * c + p.y * s, p.y * c - p.x * s) + vec2<f32>(0.5);
+    }
+    return Vertex(vec4<f32>(ndc, 0.0, 1.0), at * uv.zw + uv.xy, local, bounds.zw, color, style, uv_clip);
 }
 
 @fragment
@@ -343,50 +379,33 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
     let coverage = 1.0 - smoothstep(-0.75, 0.75, edge);
     let glyph_size = vec2<f32>(textureDimensions(glyphs));
     let uv_scale = vec2<f32>(4096.0) / glyph_size;
-    let glyph_uv = v.uv * uv_scale;
-    let mask = textureSampleLevel(glyphs, linear, glyph_uv, 0.0).r;
-    let photo = textureSampleLevel(artwork, linear, v.uv, 0.0);
-    let thumb = textureSampleLevel(thumbs, linear, v.uv, 0.0);
+    let page = i32(floor(v.uv_clip.y * 2.0));
+    let origin = vec2<f32>(0.0, f32(page) * 0.5);
+    let glyph_uv = (v.uv - origin) * uv_scale;
     var rgb = v.color.rgb;
     var alpha = v.color.a * coverage;
     if (kind == 1u) {
-        if (v.style.w > 0.01) {
-            let inv_size = 1.0 / glyph_size;
-            let clip_min = v.uv_clip.xy * uv_scale;
-            let clip_max = v.uv_clip.zw * uv_scale;
-            let sigma = max(v.style.w, 0.5);
-            let radius = i32(ceil(sigma * 2.5));
-            let inv_two_sigma2 = 0.5 / (sigma * sigma);
-            var acc = 0.0;
-            var wsum = 0.0;
-            for (var iy = -radius; iy <= radius; iy += 2) {
-                let y = f32(iy);
-                let a = exp(-y * y * inv_two_sigma2);
-                let b = select(0.0, exp(-(y + 1.0) * (y + 1.0) * inv_two_sigma2), iy < radius);
-                for (var ix = -radius; ix <= radius; ix += 2) {
-                    let x = f32(ix);
-                    let c = exp(-x * x * inv_two_sigma2);
-                    let d = select(0.0, exp(-(x + 1.0) * (x + 1.0) * inv_two_sigma2), ix < radius);
-                    let off = vec2<f32>(x + d / (c + d), y + b / (a + b)) * inv_size;
-                    let w = (a + b) * (c + d);
-                    acc += sample_glyph_bounded(glyph_uv + off, clip_min, clip_max, inv_size) * w;
-                    wsum += w;
-                }
-            }
-            alpha = v.color.a * clamp(acc / max(wsum, 1e-5), 0.0, 1.0);
-        } else {
-            alpha = v.color.a * mask;
+        var mask = textureSampleLevel(glyphs, linear, glyph_uv, page, 0.0).r;
+        if (v.style.w > 0.0) {
+            let low = glyph_uv + vec2<f32>((v.uv_clip.z - v.uv_clip.x) * uv_scale.x, 0.0);
+            mask += textureSampleLevel(glyphs, linear, low, page, 0.0).r / 256.0;
         }
+        alpha = v.color.a * mask;
     } else if (kind == 2u) {
+        let photo = textureSampleLevel(artwork, linear, v.uv, 0.0);
         rgb = photo.rgb;
-        alpha = photo.a * coverage * v.color.a;
+        alpha = photo.a * coverage * v.color.a * picture_fade(v);
     } else if (kind == 3u) {
-        var t = thumb;
+        let logical = vec2<f32>(4096.0, screen.z);
+        let grid = logical / vec2<f32>(textureDimensions(thumbs));
+        let tile = floor(v.uv_clip.xy * grid);
+        let layer = i32(tile.y * grid.x + tile.x);
+        var t: vec4<f32>;
         if (v.style.z > 0.0) {
             // Gaussian blur in atlas UV space, clamped to this thumbnail's cell.
             let sigma = v.style.z;
-            let lo = v.uv_clip.xy + vec2<f32>(0.5) / vec2<f32>(textureDimensions(thumbs));
-            let hi = v.uv_clip.zw - vec2<f32>(0.5) / vec2<f32>(textureDimensions(thumbs));
+            let lo = v.uv_clip.xy + vec2<f32>(0.5) / logical;
+            let hi = v.uv_clip.zw - vec2<f32>(0.5) / logical;
             var acc = vec4<f32>(0.0);
             var wsum = 0.0;
             for (var iy = -4; iy <= 4; iy += 1) {
@@ -394,17 +413,19 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
                     let o = vec2<f32>(f32(ix), f32(iy)) * 0.5;
                     let w = exp(-dot(o, o) * 0.5);
                     let p = clamp(v.uv + o * sigma, lo, hi);
-                    acc += textureSampleLevel(thumbs, linear, p, 0.0) * w;
+                    acc += textureSampleLevel(thumbs, linear, p * grid - tile, layer, 0.0) * w;
                     wsum += w;
                 }
             }
             t = acc / wsum;
+        } else {
+            t = textureSampleLevel(thumbs, linear, v.uv * grid - tile, layer, 0.0);
         }
         rgb = t.rgb;
-        alpha = t.a * coverage * v.color.a;
+        alpha = t.a * coverage * v.color.a * picture_fade(v);
     } else if (kind == 4u) {
         let cutoff = v.style.z * v.size.x;
-        alpha = v.color.a * mask * (1.0 - smoothstep(cutoff - 0.8, cutoff + 0.8, v.local.x));
+        alpha = v.color.a * textureSampleLevel(glyphs, linear, glyph_uv, page, 0.0).r * (1.0 - smoothstep(cutoff - 0.8, cutoff + 0.8, v.local.x));
     } else if (kind == 5u) {
         let thick = max(v.style.z, 1.0);
         let ring = (1.0 - smoothstep(-0.75, 0.75, edge)) * smoothstep(-thick - 0.75, -thick + 0.75, edge);
@@ -445,6 +466,9 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
         let icon = textureSampleLevel(logo, linear, v.uv, 0.0);
         rgb = icon.rgb;
         alpha = icon.a * coverage * v.color.a;
+    } else if (kind == 11u) {
+        let line = sd_segment(v.local, v.uv_clip.xy, v.uv_clip.zw) - v.style.x;
+        alpha = v.color.a * (1.0 - smoothstep(-0.75, 0.75, line));
     }
     return vec4<f32>(rgb * alpha, alpha);
 }

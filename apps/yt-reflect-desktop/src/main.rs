@@ -8,6 +8,7 @@ mod diagnostics;
 mod discord;
 mod discord_stream;
 mod google_auth;
+mod library;
 #[cfg(feature = "memory-profile")]
 mod memory_profile;
 mod model;
@@ -17,37 +18,20 @@ mod tray;
 mod video_embed;
 mod wallpaper;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
 
 use artwork::{ArtworkCache, ArtworkLoaded};
 use backend::{Backend, BackendEvent, BackendJob};
-use yt_reflect_audio::{Audio, Snapshot, StreamSource, TrackInfo};
-use yt_reflect_domain::catalog::{
-    AlbumPage, ArtistPage, AuthSession, CatalogItem, ExploreFeed, HomeFeed, MoodCategory,
-    PlaylistPage, ResolvedAudioStream, SearchPage, Track,
-};
-use yt_reflect_domain::equalizer::{DolbyAtmosMode, EqualizerPreset};
-use yt_reflect_domain::lyrics::Lyrics;
-use yt_reflect_ui::ui::{
-    DrawerTab, Hit, LibraryFilter, NavTab, NowPlayingMode, Route, SearchFilterTab, UiAccountState,
-    UiAction, UiArtistDetail, UiBrowsePage, UiCard, UiCollectionDetail, UiContextMenu,
-    UiDiscordState, UiEqState,
-    UiItemKind, UiLyricLine, UiMoodCard, UiPlayback, UiPlaylistRef, UiSearchPage, UiShelf,
-    UiTrack, UiViewState, compose_ui, hit_at, hover_target_at, same_target, toggle_action_key,
-    volume_fraction,
-};
-use yt_reflect_ui::{
-    APP_NAME, AppBackgroundMode, ArtworkPixels, AudioQualityPref, BackgroundVideoQuality,
-    Bootstrap, DrawResult, GlassConfig, GlassToggle, GraphicsInstance, PlayerToggle, Rect,
-    Renderer, Scene, SettingsTab, Spring, UiAnimState,
-};
+use library::Sleep;
 use model::{
     PlayQueue, QueueItem, TrackSource, album_to_ui, artist_to_ui, catalog_item_to_card,
     file_stem_name, lyrics_to_ui, playlist_summary_to_ref, playlist_to_ui, search_filter_to_domain,
@@ -60,6 +44,25 @@ use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, Windo
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
+use yt_reflect_audio::{Audio, SPECTRUM_BANDS, Snapshot, TrackInfo};
+use yt_reflect_domain::catalog::{
+    AlbumPage, ArtistPage, AuthSession, CatalogItem, ExploreFeed, HomeFeed, MoodCategory,
+    PlaylistPage, ResolvedAudioStream, SearchPage, Track,
+};
+use yt_reflect_domain::equalizer::{DolbyAtmosMode, EqualizerPreset};
+use yt_reflect_domain::lyrics::Lyrics;
+use yt_reflect_ui::ui::{
+    CollectionVerb, DrawerTab, Hit, LibraryFilter, NavTab, NowPlayingMode, Route, SearchFilterTab,
+    UiAccountState, UiAction, UiArtistDetail, UiBrowsePage, UiCard, UiCollectionDetail,
+    UiContextMenu, UiDiscordState, UiDownload, UiEqState, UiItemKind, UiLyricLine, UiMoodCard,
+    UiPlayback, UiPlaylistRef, UiSearchPage, UiShelf, UiTrack, UiViewState, compose_ui,
+    fps_from_fraction, hit_at, hover_target_at, same_target, toggle_action_key, volume_fraction,
+};
+use yt_reflect_ui::{
+    APP_NAME, AppBackgroundMode, ArtworkPixels, AudioQualityPref, BackgroundVideoQuality,
+    Bootstrap, DrawResult, GlassConfig, GlassToggle, GraphicsInstance, PlayerLayout, PlayerToggle,
+    Rect, Renderer, Scene, SettingsTab, Spring, UiAnimState,
+};
 
 const AUDIO_TYPES: &[&str] = &[
     "wav", "flac", "mp3", "m4a", "aac", "alac", "ogg", "oga", "mka", "webm", "aiff", "aif",
@@ -108,8 +111,17 @@ struct LocalMediaJob {
 struct Standby {
     request: u64,
     index: usize,
+    /// The song it is for, because the queue can change while it waits.
+    id: String,
+    attempt: usize,
     info: Option<TrackInfo>,
 }
+
+/// How often to ask for another stream of a song before giving up on it.
+const STREAM_ATTEMPTS: usize = 3;
+const OFFLINE_RETRY: Duration = Duration::from_secs(3);
+/// Prepare the next song this long before the end, even if the current one is still arriving.
+const PREPARE_BEFORE_NS: u64 = 45_000_000_000;
 
 struct LaunchOptions {
     smoke: bool,
@@ -312,9 +324,7 @@ fn peak_working_set_bytes() -> usize {
         pagefile_usage: 0,
         peak_pagefile_usage: 0,
     };
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb)
-    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
     if ok != 0 {
         pmc.peak_working_set_size
     } else {
@@ -370,6 +380,26 @@ struct App {
     metadata: Option<TrackInfo>,
     resolved_stream: Option<ResolvedAudioStream>,
     play_queue: PlayQueue,
+    /// What the listener asked for, also while there is nothing to play yet.
+    want_playing: bool,
+    saver: prefs::Saver,
+    pending_seek: Option<u64>,
+    /// There was no connection. Ask for the stream again at this moment.
+    retry_at: Option<Instant>,
+    /// The current song plays from a downloaded file.
+    from_download: bool,
+    /// Songs in a row that could not be played.
+    failures: u32,
+    /// The song whose radio was asked for, even with autoplay off.
+    radio_request: u64,
+    autoplay_seed: Option<(u64, String)>,
+    sleep: Sleep,
+    download_states: HashMap<String, UiDownload>,
+    download_cancels: HashMap<String, Arc<AtomicBool>>,
+    levels: [f32; SPECTRUM_BANDS],
+    layout_menu_open: bool,
+    dirty: Cell<bool>,
+    next_frame: Instant,
     lyrics: Lyrics,
     lyrics_ui: Vec<UiLyricLine>,
     route: Route,
@@ -542,23 +572,30 @@ impl App {
         let discord_rpc =
             discord::DiscordRpc::spawn(prefs.discord_rpc_enabled, prefs.discord_client_id.clone());
         let stream_proxy = proxy.clone();
-        let discord_stream =
-            discord_stream::DiscordStreamWatcher::spawn(prefs.discord_mute_on_stream, move |active| {
+        let discord_stream = discord_stream::DiscordStreamWatcher::spawn(
+            prefs.discord_mute_on_stream,
+            move |active| {
                 let _ = stream_proxy.send_event(Event::DiscordStreamChanged(active));
-            });
+            },
+        );
         let output_devices = yt_reflect_audio::list_output_devices();
 
-        let mut play_queue = PlayQueue {
-            repeat: prefs.queue.repeat,
-            shuffle: prefs.shuffle,
-            ..Default::default()
-        };
-        if !prefs.queue.paths().is_empty() {
+        let mut play_queue = PlayQueue::new(prefs.queue.repeat, prefs.shuffle);
+        if !prefs.session.is_empty() {
+            let items = prefs.session.iter().map(QueueItem::from_saved).collect();
+            play_queue.restore(items, prefs.session_index);
+        } else if !prefs.queue.paths().is_empty() {
             play_queue.add_local(prefs.queue.paths().to_vec());
             if let Some(idx) = prefs.queue.index() {
                 play_queue.select(idx);
             }
         }
+        let resumes = play_queue.current_item().is_some();
+        let download_states = prefs
+            .downloads
+            .iter()
+            .map(|download| (download.track.id.clone(), UiDownload::Done))
+            .collect();
 
         let mut anim = UiAnimState::default();
         anim.set_sidebar_collapsed(prefs.sidebar_collapsed);
@@ -600,6 +637,21 @@ impl App {
             metadata: None,
             resolved_stream: None,
             play_queue,
+            want_playing: false,
+            retry_at: None,
+            saver: prefs::Saver::default(),
+            pending_seek: None,
+            from_download: false,
+            failures: 0,
+            radio_request: 0,
+            autoplay_seed: None,
+            sleep: Sleep::Off,
+            download_states,
+            download_cancels: HashMap::new(),
+            levels: [0.0; SPECTRUM_BANDS],
+            layout_menu_open: false,
+            dirty: Cell::new(true),
+            next_frame: Instant::now(),
             lyrics: Lyrics::default(),
             lyrics_ui: Vec::new(),
             route: Route::Tab(NavTab::Home),
@@ -609,7 +661,7 @@ impl App {
             collection_opacity: 1.0,
             collection_loading: false,
             dock_opacity: 0.0,
-            dock_started: false,
+            dock_started: resumes,
             active_tab: NavTab::Home,
             drawer: DrawerTab::None,
             drawer_visible: DrawerTab::None,
@@ -707,7 +759,12 @@ impl App {
         app.rebuild_speed_dial();
         app.rebuild_local_library_lists();
         if let Some(bg_path) = custom_bg_path {
-            app.load_startup_wallpaper(bg_path, custom_bg_original, custom_bg_fps, custom_bg_quality);
+            app.load_startup_wallpaper(
+                bg_path,
+                custom_bg_original,
+                custom_bg_fps,
+                custom_bg_quality,
+            );
         }
         if !app.ephemeral
             && let Some(session) = auth_store::load()
@@ -787,6 +844,10 @@ impl App {
         let Some(saved) = item.to_saved() else {
             return;
         };
+        if item.artist.is_empty() && item.title == "Loading track..." {
+            // Its details arrive in a moment, and it is recorded then.
+            return;
+        }
         self.prefs.record_recent(saved);
         self.latest_recently_played_items
             .retain(|existing| existing.id != item.id);
@@ -856,12 +917,17 @@ impl App {
         self.backend.send(BackendJob::Explore);
     }
 
+    /// The frame itself is asked for in `about_to_wait`, which keeps to the frame rate limit.
     fn redraw(&self) {
-        if let Some(window) = &self.window
-            && !self.hidden
-        {
-            window.request_redraw();
-        }
+        self.dirty.set(true);
+    }
+
+    fn refresh_rate(&self) -> f64 {
+        self.window
+            .as_ref()
+            .and_then(|window| window.current_monitor())
+            .and_then(|monitor| monitor.refresh_rate_millihertz())
+            .map_or(60.0, |rate| f64::from(rate.max(24_000)) / 1000.0)
     }
 
     fn checkpoint(&mut self) {
@@ -875,9 +941,17 @@ impl App {
             self.prefs.position_ns = snapshot.position_ns;
         }
         self.prefs.queue.repeat = self.play_queue.repeat;
-        self.prefs.shuffle = self.play_queue.shuffle;
+        self.prefs.shuffle = self.play_queue.shuffled();
+        let session = self
+            .play_queue
+            .items
+            .iter()
+            .map(QueueItem::to_session)
+            .collect();
+        self.prefs
+            .record_session(session, self.play_queue.current.unwrap_or(0));
         if let Some(path) = &self.prefs_path
-            && let Err(error) = self.prefs.save(path)
+            && let Err(error) = self.saver.save(&self.prefs, path)
         {
             eprintln!("Could not save {APP_NAME} settings: {error}");
         }
@@ -900,7 +974,14 @@ impl App {
                     dur,
                 )
             } else {
-                (String::new(), String::new(), String::new(), String::new(), None, None)
+                (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                )
             };
 
         if let Some(tray) = &self.tray {
@@ -955,30 +1036,95 @@ impl App {
     fn sync_toggle_springs(&mut self, dt: f32) -> bool {
         let g = self.prefs.glass_config;
         let p = self.prefs.player_config;
-        let pairs: [(UiAction, bool); 23] = [
-            (UiAction::ToggleGlassBool(GlassToggle::ChromaticEnabled), g.chromatic_enabled),
-            (UiAction::ToggleGlassBool(GlassToggle::DepthEffect), g.depth_effect),
-            (UiAction::ToggleGlassBool(GlassToggle::AdaptiveContrast), g.adaptive_contrast),
-            (UiAction::ToggleGlassBool(GlassToggle::GlassMiniPlayer), g.glass_mini_player),
-            (UiAction::ToggleGlassBool(GlassToggle::GlassNavBar), g.glass_nav_bar),
-            (UiAction::ToggleGlassBool(GlassToggle::GlassSidePanel), g.glass_side_panel),
-            (UiAction::ToggleGlassBool(GlassToggle::SidePanelOverride), g.side_panel.enabled),
-            (UiAction::ToggleGlassBool(GlassToggle::EdgeBlurTop), g.edge_blur_top),
-            (UiAction::ToggleGlassBool(GlassToggle::EdgeBlurBottom), g.edge_blur_bottom),
-            (UiAction::TogglePlayerOption(PlayerToggle::Video), p.video_enabled),
-            (UiAction::TogglePlayerOption(PlayerToggle::FullBleed), p.full_bleed),
-            (UiAction::TogglePlayerOption(PlayerToggle::GlassBackground), p.glass_background),
-            (UiAction::TogglePlayerOption(PlayerToggle::ArtworkShadow), p.artwork_shadow),
-            (UiAction::TogglePlayerOption(PlayerToggle::ShowNextTrack), p.show_next_track),
-            (UiAction::TogglePlayerOption(PlayerToggle::ShowVolumeBar), p.show_volume_bar),
-            (UiAction::TogglePlayerOption(PlayerToggle::WavySeekBar), p.wavy_seek_bar),
+        let pairs: [(UiAction, bool); 25] = [
+            (UiAction::ToggleAutoplay, self.prefs.autoplay),
+            (
+                UiAction::ToggleRecommendedAlbums,
+                self.prefs.hide_recommended_albums,
+            ),
+            (
+                UiAction::ToggleGlassBool(GlassToggle::ChromaticEnabled),
+                g.chromatic_enabled,
+            ),
+            (
+                UiAction::ToggleGlassBool(GlassToggle::DepthEffect),
+                g.depth_effect,
+            ),
+            (
+                UiAction::ToggleGlassBool(GlassToggle::AdaptiveContrast),
+                g.adaptive_contrast,
+            ),
+            (
+                UiAction::ToggleGlassBool(GlassToggle::GlassMiniPlayer),
+                g.glass_mini_player,
+            ),
+            (
+                UiAction::ToggleGlassBool(GlassToggle::GlassNavBar),
+                g.glass_nav_bar,
+            ),
+            (
+                UiAction::ToggleGlassBool(GlassToggle::GlassSidePanel),
+                g.glass_side_panel,
+            ),
+            (
+                UiAction::ToggleGlassBool(GlassToggle::SidePanelOverride),
+                g.side_panel.enabled,
+            ),
+            (
+                UiAction::ToggleGlassBool(GlassToggle::EdgeBlurTop),
+                g.edge_blur_top,
+            ),
+            (
+                UiAction::ToggleGlassBool(GlassToggle::EdgeBlurBottom),
+                g.edge_blur_bottom,
+            ),
+            (
+                UiAction::TogglePlayerOption(PlayerToggle::Video),
+                p.video_enabled,
+            ),
+            (
+                UiAction::TogglePlayerOption(PlayerToggle::FullBleed),
+                p.full_bleed,
+            ),
+            (
+                UiAction::TogglePlayerOption(PlayerToggle::GlassBackground),
+                p.glass_background,
+            ),
+            (
+                UiAction::TogglePlayerOption(PlayerToggle::ArtworkShadow),
+                p.artwork_shadow,
+            ),
+            (
+                UiAction::TogglePlayerOption(PlayerToggle::ShowNextTrack),
+                p.show_next_track,
+            ),
+            (
+                UiAction::TogglePlayerOption(PlayerToggle::ShowVolumeBar),
+                p.show_volume_bar,
+            ),
+            (
+                UiAction::TogglePlayerOption(PlayerToggle::WavySeekBar),
+                p.wavy_seek_bar,
+            ),
             (UiAction::ToggleLyricsGlow, self.prefs.lyrics_config.glow),
-            (UiAction::ToggleEqEnabled, self.prefs.eq_enabled && !self.prefs.dolby_atmos),
-            (UiAction::ToggleAudioNormalization, self.prefs.audio_normalization),
+            (
+                UiAction::ToggleEqEnabled,
+                self.prefs.eq_enabled && !self.prefs.dolby_atmos,
+            ),
+            (
+                UiAction::ToggleAudioNormalization,
+                self.prefs.audio_normalization,
+            ),
             (UiAction::ToggleDolbyAtmos, self.prefs.dolby_atmos),
             (UiAction::ToggleDiscordRpc, self.prefs.discord_rpc_enabled),
-            (UiAction::ToggleDiscordMuteOnStream, self.prefs.discord_mute_on_stream),
-            (UiAction::ToggleKeyboardShortcuts, self.prefs.keyboard_shortcuts_enabled),
+            (
+                UiAction::ToggleDiscordMuteOnStream,
+                self.prefs.discord_mute_on_stream,
+            ),
+            (
+                UiAction::ToggleKeyboardShortcuts,
+                self.prefs.keyboard_shortcuts_enabled,
+            ),
         ];
 
         let mut animating = false;
@@ -1009,33 +1155,8 @@ impl App {
 
     fn index_catalog_items(&mut self, items: &[CatalogItem]) {
         for item in items {
-            match item {
-                CatalogItem::Song(track) => self.index_track(track),
-                CatalogItem::Playlist(pl) => {
-                    if !self.playlists.iter().any(|p| p.id == pl.id) && self.playlists.len() < 12 {
-                        self.playlists
-                            .push(playlist_summary_to_ref(pl, &mut self.artwork));
-                    }
-                }
-                CatalogItem::Artist(artist) => {
-                    if !self
-                        .library_artists
-                        .iter()
-                        .any(|a| a.id == artist.browse_id)
-                        && self.library_artists.len() < 16
-                    {
-                        self.library_artists
-                            .push(catalog_item_to_card(item, &mut self.artwork));
-                    }
-                }
-                CatalogItem::Album(album) => {
-                    if !self.library_albums.iter().any(|a| a.id == album.browse_id)
-                        && self.library_albums.len() < 16
-                    {
-                        self.library_albums
-                            .push(catalog_item_to_card(item, &mut self.artwork));
-                    }
-                }
+            if let CatalogItem::Song(track) = item {
+                self.index_track(track);
             }
         }
     }
@@ -1043,6 +1164,9 @@ impl App {
     fn rebuild_speed_dial(&mut self) {
         let mut tracks = Vec::new();
         for saved in &self.prefs.recently_played {
+            if self.prefs.is_disliked(&saved.id) || self.prefs.is_hidden(&saved.id) {
+                continue;
+            }
             tracks.push(QueueItem::from_saved(saved).to_ui_track(&mut self.artwork));
             if tracks.len() >= 9 {
                 break;
@@ -1079,6 +1203,10 @@ impl App {
         self.serial = request;
         self.current = request;
         self.play_queue.select(index);
+        self.want_playing = play;
+        self.pending_seek = None;
+        self.retry_at = None;
+        self.from_download = false;
         self.audio.stop();
         self.standby = None;
         self.standby_failed = false;
@@ -1129,13 +1257,25 @@ impl App {
                     );
                     transport.volume(self.prefs.volume);
                 }
-                self.backend.resolve_stream(
-                    request,
-                    false,
-                    video_id.clone(),
-                    audio_quality_mode(self.prefs.audio_quality),
-                    self.stream_retry_offset,
-                );
+                let download = self.prefs.download(video_id).cloned();
+                self.from_download = download.is_some_and(|download| {
+                    self.audio.load_file(
+                        request,
+                        download.path,
+                        download.loudness_db_x100,
+                        position_ns,
+                        play,
+                    )
+                });
+                if !self.from_download {
+                    self.backend.resolve_stream(
+                        request,
+                        false,
+                        video_id.clone(),
+                        audio_quality_mode(self.prefs.audio_quality),
+                        self.stream_retry_offset,
+                    );
+                }
                 self.backend.send(BackendJob::Lyrics {
                     request,
                     video_id: video_id.clone(),
@@ -1178,71 +1318,19 @@ impl App {
         if let Some(track) = self.track_index.get(id) {
             return Some(QueueItem::from_track(track));
         }
-        if let Some(saved) = self.prefs.recently_played.iter().find(|t| t.id == id) {
-            return Some(QueueItem::from_saved(saved));
-        }
         if let Some(item) = self.play_queue.items.iter().find(|t| t.id == id) {
             return Some(item.clone());
         }
+        if let Some(saved) = self.prefs.recently_played.iter().find(|t| t.id == id) {
+            return Some(QueueItem::from_saved(saved));
+        }
+        if let Some(download) = self.prefs.download(id) {
+            return Some(QueueItem::from_saved(&download.track));
+        }
         if !id.is_empty() && !id.starts_with("local:") {
-            return Some(QueueItem {
-                id: id.to_owned(),
-                source: TrackSource::YouTube {
-                    video_id: id.to_owned(),
-                    playlist_id: None,
-                },
-                title: String::from("Loading track..."),
-                artist: String::new(),
-                artist_id: None,
-                album: String::new(),
-                duration_secs: None,
-                thumbnail_url: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
-                explicit: false,
-                is_video: false,
-            });
+            return Some(QueueItem::from_video_id(id));
         }
         None
-    }
-
-    fn open_context_menu_for(&mut self, track_id: String, x: f32, y: f32) {
-        let liked = self.prefs.is_liked(&track_id);
-        let (title, artist, artist_id, album_id) = if let Some(track) =
-            self.track_index.get(&track_id)
-        {
-            (
-                track.title.clone(),
-                track.artist_display(),
-                track.artists.first().and_then(|a| a.id.clone()),
-                track.album.as_ref().map(|a| a.id.clone()),
-            )
-        } else if let Some(saved) = self.prefs.recently_played.iter().find(|t| t.id == track_id) {
-            (
-                saved.title.clone(),
-                saved.artist.clone(),
-                saved.artist_id.clone(),
-                None,
-            )
-        } else if let Some(item) = self.play_queue.items.iter().find(|t| t.id == track_id) {
-            (
-                item.title.clone(),
-                item.artist.clone(),
-                item.artist_id.clone(),
-                None,
-            )
-        } else {
-            (String::from("Track"), String::new(), None, None)
-        };
-        self.context_menu = Some(UiContextMenu {
-            x,
-            y,
-            track_id,
-            title,
-            artist,
-            artist_id,
-            album_id,
-            liked,
-        });
-        self.anim.trigger_context_pop();
     }
 
     fn add_local_paths(&mut self, paths: Vec<PathBuf>, start: bool) {
@@ -1278,27 +1366,28 @@ impl App {
             } else {
                 self.status = Some("Audio worker is busy. Try again.".into());
             }
+        } else if self.play_queue.current_item().is_some() {
+            // Nothing to move yet. Start from there once the song opens.
+            self.prefs.position_ns = position;
+            self.pending_seek = Some(position);
         }
     }
 
     fn toggle_play(&mut self) {
-        let snap = self.audio.snapshot();
         if let Some(current) = self.play_queue.current {
+            let snap = self.audio.snapshot();
             if self.loading {
-                return;
-            }
-            if !self.loaded || snap.ended {
-                self.load_queue_index(
-                    current,
-                    if snap.ended {
-                        0
-                    } else {
-                        self.prefs.position_ns
-                    },
-                    true,
-                );
+                self.set_playing(!self.want_playing);
+            } else if !self.loaded || snap.ended {
+                let position = if snap.ended && self.loaded {
+                    0
+                } else {
+                    self.prefs.position_ns
+                };
+                self.failures = 0;
+                self.load_queue_index(current, position, true);
             } else {
-                self.audio.set_playing(!snap.playing);
+                self.set_playing(!snap.playing);
             }
         } else if let Some(first) = self.first_playable_track() {
             self.play_single_track(first);
@@ -1501,8 +1590,14 @@ impl App {
         if let Err(e) = std::thread::Builder::new()
             .name("wallpaper-quality".into())
             .spawn(move || {
-                let result =
-                    wallpaper::transcode(&source, &folder, quality, keep_original, id, proxy.clone());
+                let result = wallpaper::transcode(
+                    &source,
+                    &folder,
+                    quality,
+                    keep_original,
+                    id,
+                    proxy.clone(),
+                );
                 let _ = proxy.send_event(Event::WallpaperReady(
                     id,
                     WallpaperTask::SwitchQuality,
@@ -1525,6 +1620,8 @@ impl App {
     }
 
     fn save_background(&mut self, old: &[Option<PathBuf>]) {
+        // Files are deleted below, so this has to be on the disk and nothing older may follow it.
+        self.saver.finish();
         if let Some(path) = &self.prefs_path
             && let Err(e) = self.prefs.save(path)
         {
@@ -1583,6 +1680,8 @@ impl App {
 
     fn enter_location(&mut self, next: Location) {
         self.context_menu = None;
+        self.layout_menu_open = false;
+        self.quality_menu_open = false;
         self.route = next.route;
         if let Route::Tab(tab) = next.route {
             self.active_tab = tab;
@@ -1645,8 +1744,9 @@ impl App {
         });
     }
 
-    fn prepare_home_feed(&mut self, chip: Option<usize>, feed: HomeFeed) -> PreparedHomeFeed {
+    fn prepare_home_feed(&mut self, chip: Option<usize>, mut feed: HomeFeed) -> PreparedHomeFeed {
         let prep_start = Instant::now();
+        self.filter_feed(&mut feed);
         let shelves = sections_to_shelves(&feed.sections, &mut self.artwork);
         self.mood_bench
             .record_feed_prep(prep_start.elapsed().as_micros() as u64);
@@ -1845,6 +1945,9 @@ impl App {
     fn rebuild_radio_cards(&mut self) {
         let mut cards = Vec::new();
         for saved in &self.prefs.recently_played {
+            if self.prefs.is_disliked(&saved.id) || self.prefs.is_hidden(&saved.id) {
+                continue;
+            }
             cards.push(UiCard {
                 id: saved.id.clone(),
                 title: saved.title.clone(),
@@ -2103,12 +2206,12 @@ impl App {
                 }
             }
             UiAction::SetNowPlayingMode(mode) => {
-                let mode = if mode == NowPlayingMode::Video && !self.prefs.player_config.video_enabled
-                {
-                    NowPlayingMode::Song
-                } else {
-                    mode
-                };
+                let mode =
+                    if mode == NowPlayingMode::Video && !self.prefs.player_config.video_enabled {
+                        NowPlayingMode::Song
+                    } else {
+                        mode
+                    };
                 if self.now_playing_mode != mode {
                     let rank = |m: NowPlayingMode| match m {
                         NowPlayingMode::Song => 0i32,
@@ -2153,16 +2256,10 @@ impl App {
             }
             UiAction::TogglePlay => self.toggle_play(),
             UiAction::ToggleShuffle => {
-                self.play_queue.shuffle = !self.play_queue.shuffle;
-                self.prefs.shuffle = self.play_queue.shuffle;
-                self.status = Some(
-                    if self.play_queue.shuffle {
-                        "Shuffle on"
-                    } else {
-                        "Shuffle off"
-                    }
-                    .into(),
-                );
+                let shuffle = !self.play_queue.shuffled();
+                self.play_queue.set_shuffle(shuffle);
+                self.prefs.shuffle = shuffle;
+                self.status = Some(if shuffle { "Shuffle on" } else { "Shuffle off" }.into());
             }
             UiAction::Previous => {
                 if self.loaded && self.audio.snapshot().position_ns >= 3_000_000_000 {
@@ -2171,11 +2268,7 @@ impl App {
                     self.load_queue_index(index, 0, true);
                 }
             }
-            UiAction::Next => {
-                if let Some(index) = self.play_queue.next(false) {
-                    self.load_queue_index(index, 0, true);
-                }
-            }
+            UiAction::Next => self.skip_to_next(),
             UiAction::Seek(fraction) => {
                 let dur = self.track_duration(self.audio.snapshot());
                 if let Some(duration) = dur {
@@ -2198,25 +2291,12 @@ impl App {
             }
             UiAction::ToggleLike => {
                 if let Some(id) = self.play_queue.current_item().map(|t| t.id.clone()) {
-                    let liked = self.prefs.toggle_like(&id);
-                    self.rebuild_local_library_lists();
-                    if self.auth_session.is_some() {
-                        self.sync_liked_item(&id, liked);
-                    }
-                    if self.backend.is_authenticated() && !id.starts_with("local:") {
-                        self.backend.send(BackendJob::LikeVideo {
-                            video_id: id,
-                            liked,
-                        });
-                    }
-                    self.status = Some(
-                        if liked {
-                            "Saved to Library"
-                        } else {
-                            "Removed from Library"
-                        }
-                        .into(),
-                    );
+                    self.set_like(id);
+                }
+            }
+            UiAction::ToggleDislike => {
+                if let Some(id) = self.play_queue.current_item().map(|t| t.id.clone()) {
+                    self.set_dislike(id);
                 }
             }
             UiAction::ToggleStarArtist => {
@@ -2242,6 +2322,14 @@ impl App {
             }
             UiAction::ToggleRepeat => {
                 self.play_queue.repeat = self.play_queue.repeat.cycle();
+                self.status = Some(
+                    match self.play_queue.repeat_mode_u8() {
+                        1 => "Repeating the whole queue",
+                        2 => "Repeating this song",
+                        _ => "Repeat off",
+                    }
+                    .into(),
+                );
             }
             UiAction::ToggleCrossfade => {
                 self.prefs.crossfade_ms = match self.prefs.crossfade_ms {
@@ -2374,10 +2462,17 @@ impl App {
                     });
                 }
             }
+            UiAction::PlayCard {
+                kind: kind @ (UiItemKind::Album | UiItemKind::Playlist),
+                id,
+            } => self.use_collection(kind, id, CollectionVerb::Play),
             UiAction::OpenCard { kind, id } | UiAction::PlayCard { kind, id } => match kind {
                 UiItemKind::Song | UiItemKind::Radio => {
                     if let Some(item) = self.queue_item_for_id(&id) {
                         self.play_single_track(item);
+                        if kind == UiItemKind::Radio {
+                            self.radio_request = self.current;
+                        }
                     }
                 }
                 UiItemKind::Artist => self.open_artist(id),
@@ -2409,6 +2504,12 @@ impl App {
                 {
                     let items: Vec<QueueItem> =
                         page.songs.iter().map(QueueItem::from_track).collect();
+                    if let Some(start) = track_position(&items, &id, index) {
+                        self.play_track_list(items, start);
+                        self.extend_from_open_playlist();
+                    }
+                } else if self.route == Route::LibrarySection(LibraryFilter::Downloaded) {
+                    let items = self.downloaded_items();
                     if let Some(start) = track_position(&items, &id, index) {
                         self.play_track_list(items, start);
                     }
@@ -2453,20 +2554,12 @@ impl App {
                 }
             }
             UiAction::PlayCollection => {
-                if self.route == Route::Album
-                    && let Some(page) = &self.album_page
-                    && !page.songs.is_empty()
-                {
-                    let items: Vec<QueueItem> =
-                        page.songs.iter().map(QueueItem::from_track).collect();
-                    self.play_track_list(items, 0);
-                } else if self.route == Route::Playlist
-                    && let Some(page) = &self.playlist_page
-                    && !page.songs.is_empty()
-                {
-                    let items: Vec<QueueItem> =
-                        page.songs.iter().map(QueueItem::from_track).collect();
-                    self.play_track_list(items, 0);
+                let open = self
+                    .collection_ui
+                    .as_ref()
+                    .map(|open| (open.kind, open.id.clone()));
+                if let Some((kind, id)) = open {
+                    self.use_collection(kind, id, CollectionVerb::Play);
                 }
             }
             UiAction::OpenCurrentArtist => {
@@ -2505,7 +2598,86 @@ impl App {
             UiAction::OpenLocalFiles => self.choose_files(),
             UiAction::OpenLocalFolder => self.choose_folder(),
             UiAction::OpenContextMenu { track_id, x, y } => {
-                self.open_context_menu_for(track_id, x, y);
+                self.open_track_menu(track_id, x, y);
+            }
+            UiAction::OpenCardMenu { kind, id, x, y } => self.open_card_menu(kind, id, x, y),
+            UiAction::Collection { kind, id, verb } => {
+                self.context_menu = None;
+                self.use_collection(kind, id, verb);
+            }
+            UiAction::ContextToggleDislike(id) => {
+                self.context_menu = None;
+                self.set_dislike(id);
+            }
+            UiAction::ContextRemoveFromPlaylist(id) => {
+                self.context_menu = None;
+                self.remove_from_open_playlist(&id);
+            }
+            UiAction::ContextRemoveFromQueue(index) => {
+                self.context_menu = None;
+                if self.play_queue.remove(index) {
+                    self.status = Some("Removed from queue".into());
+                }
+            }
+            UiAction::ContextDownload(id) => {
+                self.context_menu = None;
+                self.download_song(&id);
+            }
+            UiAction::ContextRemoveDownload(id) => {
+                self.context_menu = None;
+                self.remove_download(&id);
+            }
+            UiAction::ContextHide { id, title } => {
+                self.context_menu = None;
+                self.hide_recommendation(&id, &title);
+            }
+            UiAction::ToggleLayoutMenu => {
+                self.layout_menu_open = !self.layout_menu_open;
+                self.quality_menu_open = false;
+            }
+            UiAction::ToggleAutoplay => {
+                self.prefs.autoplay = !self.prefs.autoplay;
+                self.autoplay_seed = None;
+                self.status = Some(
+                    if self.prefs.autoplay {
+                        "Similar songs will follow the queue"
+                    } else {
+                        "The music stops when the queue ends"
+                    }
+                    .into(),
+                );
+                self.checkpoint();
+            }
+            UiAction::ToggleRecommendedAlbums => {
+                self.prefs.hide_recommended_albums = !self.prefs.hide_recommended_albums;
+                if self.prefs.hide_recommended_albums {
+                    self.refilter_recommendations();
+                } else {
+                    self.reload_recommendations();
+                }
+                self.checkpoint();
+            }
+            UiAction::RestoreHidden => {
+                self.prefs.hidden.clear();
+                self.reload_recommendations();
+                self.status = Some("Hidden recommendations can appear again".into());
+                self.checkpoint();
+            }
+            UiAction::ClearQueue => {
+                self.play_queue.clear_upcoming();
+                self.status = Some("Queue cleared".into());
+            }
+            UiAction::OpenDownloadsFolder => self.open_downloads_folder(),
+            UiAction::SetMaxFps(fps) => {
+                self.prefs.max_fps = if fps == 0 {
+                    0
+                } else {
+                    fps.clamp(prefs::MIN_FPS, prefs::MAX_FPS)
+                };
+                self.checkpoint();
+            }
+            UiAction::MaxFpsSlider(fraction) => {
+                self.prefs.max_fps = fps_from_fraction(fraction);
             }
             UiAction::CloseContextMenu => {
                 self.context_menu = None;
@@ -2530,29 +2702,12 @@ impl App {
                 self.context_menu = None;
                 if let Some(item) = self.queue_item_for_id(&id) {
                     self.play_single_track(item);
+                    self.radio_request = self.current;
                 }
             }
             UiAction::ContextToggleLike(id) => {
                 self.context_menu = None;
-                let liked = self.prefs.toggle_like(&id);
-                self.rebuild_local_library_lists();
-                if self.auth_session.is_some() {
-                    self.sync_liked_item(&id, liked);
-                }
-                if self.backend.is_authenticated() && !id.starts_with("local:") {
-                    self.backend.send(BackendJob::LikeVideo {
-                        video_id: id,
-                        liked,
-                    });
-                }
-                self.status = Some(
-                    if liked {
-                        "Saved to Library"
-                    } else {
-                        "Removed from Library"
-                    }
-                    .into(),
-                );
+                self.set_like(id);
             }
             UiAction::ContextGoToArtist(artist_id) => {
                 self.context_menu = None;
@@ -2562,12 +2717,12 @@ impl App {
                 self.context_menu = None;
                 self.open_album(album_id);
             }
-            UiAction::OpenDebugTerminal => {
-                match self.diagnostics.open() {
-                    Ok(()) => self.status = None,
-                    Err(error) => self.status = Some(format!("Could not open debug terminal ({error})")),
+            UiAction::OpenDebugTerminal => match self.diagnostics.open() {
+                Ok(()) => self.status = None,
+                Err(error) => {
+                    self.status = Some(format!("Could not open debug terminal ({error})"))
                 }
-            }
+            },
             UiAction::CloseDebugTerminal => self.diagnostics.close(),
             UiAction::SetGlassRenderScale(scale) => {
                 self.prefs.glass_config.render_scale_percent = scale;
@@ -2576,7 +2731,10 @@ impl App {
             }
             UiAction::SetGlassAntialiasing(quality) => {
                 self.prefs.glass_config.antialiasing = quality;
-                diagnostics::record(format_args!("Liquid Glass antialiasing set to {} sample(s)", quality.samples()));
+                diagnostics::record(format_args!(
+                    "Liquid Glass antialiasing set to {} sample(s)",
+                    quality.samples()
+                ));
                 self.checkpoint();
             }
             UiAction::SetGlassPreset(preset) => {
@@ -2668,6 +2826,7 @@ impl App {
             }
             UiAction::ToggleQualityMenu => {
                 self.quality_menu_open = !self.quality_menu_open;
+                self.layout_menu_open = false;
             }
             UiAction::SetAudioQuality(q) => {
                 self.prefs.audio_quality = q;
@@ -2677,8 +2836,15 @@ impl App {
                     && let Some(item) = self.play_queue.items.get(idx)
                     && matches!(item.source, TrackSource::YouTube { .. })
                 {
-                    let snap = self.audio.snapshot();
-                    self.load_queue_index(idx, snap.position_ns, snap.playing);
+                    let position = if self.loaded {
+                        self.audio.snapshot().position_ns
+                    } else {
+                        self.prefs.position_ns
+                    };
+                    let playing = self.wants_to_play();
+                    if self.loaded || self.loading {
+                        self.load_queue_index(idx, position, playing);
+                    }
                 }
             }
             UiAction::SetLyricsFont(font) => {
@@ -2721,17 +2887,10 @@ impl App {
                 };
                 self.activate(UiAction::SetDrawer(target));
             }
-            UiAction::SleepTimer => {
-                self.status = Some("Playback active".into());
-            }
+            UiAction::SleepTimer => self.cycle_sleep(),
             UiAction::AudioOutput => {
-                let snap = self.audio.snapshot();
-                let badge = snap.format_badge();
-                self.status = Some(if badge.is_empty() {
-                    "System default audio output".into()
-                } else {
-                    format!("Output: {badge}")
-                });
+                self.output_devices = yt_reflect_audio::list_output_devices();
+                self.activate(UiAction::OpenSettingsTab(SettingsTab::Equalizer));
             }
         }
         self.redraw();
@@ -2855,6 +3014,9 @@ impl App {
                 "e" => self.activate(UiAction::SetDrawer(DrawerTab::Equalizer)),
                 "m" => self.activate(UiAction::ToggleMute),
                 "s" => self.activate(UiAction::ToggleShuffle),
+                "r" => self.activate(UiAction::ToggleRepeat),
+                "f" => self.activate(UiAction::ToggleLike),
+                "d" => self.activate(UiAction::ToggleDislike),
                 _ => {}
             },
             Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
@@ -2876,7 +3038,11 @@ impl App {
                         });
                     }
                 } else {
-                    let current = self.audio.snapshot().position_ns;
+                    let current = if self.loaded {
+                        self.audio.snapshot().position_ns
+                    } else {
+                        self.prefs.position_ns
+                    };
                     const STEP: u64 = 5_000_000_000;
                     self.seek(if forward {
                         current.saturating_add(STEP)
@@ -2894,6 +3060,11 @@ impl App {
             Key::Named(NamedKey::Escape) => {
                 if self.context_menu.is_some() {
                     self.context_menu = None;
+                } else if self.playlist_picker_track_id.is_some() {
+                    self.playlist_picker_track_id = None;
+                } else if self.layout_menu_open || self.quality_menu_open {
+                    self.layout_menu_open = false;
+                    self.quality_menu_open = false;
                 } else if self.drawer != DrawerTab::None {
                     self.activate(UiAction::SetDrawer(DrawerTab::None));
                 } else if !self.back_stack.is_empty() {
@@ -2911,6 +3082,12 @@ impl App {
     }
 
     fn pump(&mut self) {
+        if self.retry_at.is_some_and(|at| at <= Instant::now()) {
+            self.retry_at = None;
+            if let Some(item) = self.play_queue.current_item() {
+                self.resolve_current(item.id.clone());
+            }
+        }
         let snapshot = self.audio.snapshot();
         if let Some(transport) = &mut self.transport {
             transport.playback(snapshot);
@@ -2923,6 +3100,9 @@ impl App {
             let next = self.standby.take().unwrap();
             self.current = next.request;
             self.standby_failed = false;
+            self.stream_retry_offset = 0;
+            self.pending_seek = None;
+            self.from_download = self.prefs.download(&next.id).is_some();
             self.prefs.position_ns = 0;
             self.resolved_stream = None;
             self.lyrics = Lyrics::default();
@@ -2966,66 +3146,159 @@ impl App {
             }
             self.accept_track(next.request, next.info.unwrap());
         }
+        self.advance_sleep();
+        self.keep_queue_going();
         if snapshot.ended && self.loaded && !self.ended_handled {
             self.ended_handled = true;
-            self.audio.set_playing(false);
-            if let Some(next) = self.play_queue.next(true) {
+            let next = self.automatic_next();
+            self.set_playing(false);
+            if self.sleep == Sleep::EndOfTrack {
+                self.sleep = Sleep::Off;
+            }
+            if let Some(next) = next {
                 self.load_queue_index(next, 0, true);
             }
             self.redraw();
         }
-        if self.loaded
-            && !self.loading
-            && !snapshot.ended
-            && snapshot.request == self.current
-            && !self.standby_failed
-            && self.standby.is_none()
-            && snapshot.duration_ns.is_some_and(|duration| {
-                duration.saturating_sub(snapshot.position_ns)
-                    <= (self.prefs.crossfade_ms + 4000) * 1_000_000
-            })
-            && let Some(index) = self.play_queue.next(true)
-            && let Some(next_item) = self.play_queue.items.get(index).cloned()
-        {
-            let request = self.serial.wrapping_add(1);
-            match next_item.source {
-                TrackSource::Local(path) => {
-                    if self
-                        .audio
-                        .prepare(self.current, request, path, self.prefs.crossfade_ms)
-                    {
-                        self.serial = request;
-                        self.standby = Some(Standby {
-                            request,
-                            index,
-                            info: None,
-                        });
-                    }
+        if !self.loaded || self.loading || snapshot.ended || snapshot.request != self.current {
+            return;
+        }
+        let Some(duration) = snapshot.duration_ns else {
+            return;
+        };
+        let left = duration.saturating_sub(snapshot.position_ns);
+        let next = self
+            .automatic_next()
+            .and_then(|index| Some((index, self.play_queue.items.get(index)?.clone())));
+        if let Some(standby) = &mut self.standby {
+            match &next {
+                Some((index, item)) if item.id == standby.id => standby.index = *index,
+                // The queue changed. Too close to the end the two songs may be blending already.
+                _ if left > (self.prefs.crossfade_ms + 1500) * 1_000_000 => {
+                    self.audio.drop_prepared(standby.request);
+                    self.standby = None;
+                    self.standby_failed = false;
                 }
-                TrackSource::YouTube { video_id, .. } => {
-                    self.serial = request;
-                    self.standby = Some(Standby {
-                        request,
-                        index,
-                        info: None,
-                    });
-                    self.backend.resolve_stream(
-                        request,
-                        true,
-                        video_id,
-                        audio_quality_mode(self.prefs.audio_quality),
-                        0,
-                    );
-                }
+                _ => {}
             }
         }
+        if self.standby.is_none()
+            && !self.standby_failed
+            && (snapshot.buffered >= 0.999 || left <= PREPARE_BEFORE_NS)
+            && let Some((index, item)) = next
+        {
+            let request = self.serial.wrapping_add(1);
+            let standby = Standby {
+                request,
+                index,
+                id: item.id,
+                attempt: 0,
+                info: None,
+            };
+            let file = match &item.source {
+                TrackSource::Local(path) => Some((path.clone(), None)),
+                TrackSource::YouTube { video_id, .. } => self
+                    .prefs
+                    .download(video_id)
+                    .map(|download| (download.path.clone(), download.loudness_db_x100)),
+            };
+            if let Some((path, loudness)) = file {
+                if self.audio.prepare_file(
+                    self.current,
+                    request,
+                    path,
+                    loudness,
+                    self.prefs.crossfade_ms,
+                ) {
+                    self.serial = request;
+                    self.standby = Some(standby);
+                }
+            } else {
+                self.serial = request;
+                self.standby = Some(standby);
+                self.resolve_standby();
+            }
+        }
+    }
+
+    /// Asks for the stream of the next song.
+    fn resolve_standby(&self) {
+        if let Some(next) = &self.standby {
+            self.backend.resolve_stream(
+                next.request,
+                true,
+                next.id.clone(),
+                audio_quality_mode(self.prefs.audio_quality),
+                next.attempt,
+            );
+        }
+    }
+
+    /// The next song could not be prepared. Try another way, or leave it for when its turn comes.
+    fn retry_standby(&mut self) {
+        let Some(next) = &mut self.standby else {
+            return;
+        };
+        next.attempt += 1;
+        if next.attempt < STREAM_ATTEMPTS && !next.id.starts_with("local:") {
+            self.resolve_standby();
+        } else {
+            self.standby = None;
+            self.standby_failed = true;
+        }
+    }
+
+    /// Playback broke in a way the audio engine could not repair by itself.
+    fn recover_current(&mut self, message: String) {
+        let snapshot = self.audio.snapshot();
+        if self.loaded && snapshot.request == self.current && snapshot.position_ns > 0 {
+            self.prefs.position_ns = snapshot.position_ns;
+        }
+        let video_id = match self.play_queue.current_item().map(|item| &item.source) {
+            Some(TrackSource::YouTube { video_id, .. }) => video_id.clone(),
+            _ => {
+                self.give_up_on_track(message);
+                return;
+            }
+        };
+        if std::mem::take(&mut self.from_download) {
+            diagnostics::record(format_args!("Downloaded file failed, streaming instead"));
+        } else if message.starts_with("network error") {
+            // Every song would fail now, so skipping would only lose the place in the queue.
+            self.loading = true;
+            self.retry_at = Some(Instant::now() + OFFLINE_RETRY);
+            self.status = Some("No connection. Trying again...".into());
+            self.redraw();
+            return;
+        } else if self.stream_retry_offset < STREAM_ATTEMPTS {
+            self.stream_retry_offset += 1;
+        } else {
+            self.give_up_on_track(message);
+            return;
+        }
+        self.loading = true;
+        self.resolve_current(video_id);
+    }
+
+    fn resolve_current(&self, video_id: String) {
+        self.backend.resolve_stream(
+            self.current,
+            false,
+            video_id,
+            audio_quality_mode(self.prefs.audio_quality),
+            self.stream_retry_offset,
+        );
     }
 
     fn accept_track(&mut self, request: u64, mut info: TrackInfo) {
         self.loading = false;
         self.loaded = true;
         self.ended_handled = false;
+        self.failures = 0;
         self.status = None;
+        if let Some(position) = self.pending_seek.take() {
+            self.seek(position);
+        }
         self.ensure_transport();
         if let Some(item) = self.play_queue.current_item().cloned() {
             match item.source {
@@ -3056,11 +3329,20 @@ impl App {
             }
         }
         self.metadata = Some(info);
+        self.checkpoint();
         self.redraw();
     }
 
     fn handle_backend_event(&mut self, event: BackendEvent) {
-        diagnostics::record(format_args!("Backend {}", event.kind()));
+        if !matches!(
+            event,
+            BackendEvent::Download {
+                update: backend::DownloadUpdate::Progress(_),
+                ..
+            }
+        ) {
+            diagnostics::record(format_args!("Backend {}", event.kind()));
+        }
         match event {
             BackendEvent::Home {
                 epoch,
@@ -3086,7 +3368,8 @@ impl App {
             }
             BackendEvent::HomeMore { epoch, result } if epoch == self.home_epoch => {
                 self.loading_more = false;
-                if let Ok(more) = result {
+                if let Ok(mut more) = result {
+                    self.filter_feed(&mut more);
                     for section in &more.sections {
                         self.index_catalog_items(&section.items);
                     }
@@ -3100,7 +3383,8 @@ impl App {
             }
             BackendEvent::Radio { result } => {
                 self.loading = false;
-                if let Ok(feed) = result {
+                if let Ok(mut feed) = result {
+                    self.filter_feed(&mut feed);
                     for section in &feed.sections {
                         self.index_catalog_items(&section.items);
                     }
@@ -3112,28 +3396,14 @@ impl App {
             }
             BackendEvent::Explore { result } => {
                 self.loading = false;
-                if let Ok((feed, mood_sections)) = result {
+                if let Ok((mut feed, mood_sections)) = result {
                     for section in &feed.sections {
                         self.index_catalog_items(&section.items);
                     }
                     for section in &feed.charts {
                         self.index_catalog_items(&section.items);
                     }
-                    let mut shelves = Vec::new();
-                    if !feed.new_releases.is_empty() {
-                        shelves.push(UiShelf {
-                            title: String::from("New releases"),
-                            strapline: None,
-                            cards: feed
-                                .new_releases
-                                .iter()
-                                .map(|a| model::album_to_card(a, &mut self.artwork))
-                                .collect(),
-                        });
-                    }
-                    shelves.extend(sections_to_shelves(&feed.charts, &mut self.artwork));
-                    shelves.extend(sections_to_shelves(&feed.sections, &mut self.artwork));
-                    self.explore_shelves = shelves;
+                    self.explore_shelves = self.explore_shelves_of(&mut feed);
                     let mut all_moods = Vec::new();
                     for section in mood_sections {
                         for m in section.items {
@@ -3428,6 +3698,11 @@ impl App {
                         self.index_track(track);
                     }
                     self.liked_items = liked.songs.iter().map(QueueItem::from_track).collect();
+                    for item in &self.liked_items {
+                        if !self.prefs.is_liked(&item.id) {
+                            self.prefs.toggle_like(&item.id);
+                        }
+                    }
                     self.liked_tracks = self
                         .liked_items
                         .iter()
@@ -3565,9 +3840,23 @@ impl App {
                         }
                     }
                 }
-                let more: Vec<QueueItem> = page.tracks.iter().map(QueueItem::from_track).collect();
-                self.play_queue.append_unique(more);
+                if self.prefs.autoplay || self.radio_request == request {
+                    self.extend_with_similar(&page.tracks);
+                }
             }
+            BackendEvent::Autoplay {
+                queue,
+                result: Ok(page),
+            } if queue == self.play_queue.serial => self.extend_with_similar(&page.tracks),
+            BackendEvent::Collected { purpose, result } => match result {
+                Ok((title, tracks)) => self.apply_collection(purpose, title, tracks),
+                Err(error) => self.status = Some(format!("Could not load the songs: {error}")),
+            },
+            BackendEvent::Download { video_id, update } => self.update_download(video_id, update),
+            BackendEvent::RemovedFromPlaylist {
+                playlist_id,
+                result,
+            } => self.removed_from_playlist(&playlist_id, result),
             BackendEvent::Stream {
                 request,
                 prefetch,
@@ -3576,20 +3865,20 @@ impl App {
                 if !prefetch && request == self.current {
                     match result {
                         Ok(stream) => {
-                            let source = StreamSource::from(&stream);
+                            let source = backend::stream_source(&self.backend.client(), &stream);
                             self.resolved_stream = Some(stream);
-                            if !self
-                                .audio
-                                .load_url(request, source, self.prefs.position_ns, true)
-                            {
+                            self.pending_seek = None;
+                            if !self.audio.load_url(
+                                request,
+                                source,
+                                self.prefs.position_ns,
+                                self.want_playing,
+                            ) {
                                 self.loading = false;
                                 self.status = Some("Audio worker is busy".into());
                             }
                         }
-                        Err(err) => {
-                            self.loading = false;
-                            self.status = Some(format!("Stream error: {err}"));
-                        }
+                        Err(err) => self.recover_current(err),
                     }
                 } else if prefetch
                     && self
@@ -3599,21 +3888,17 @@ impl App {
                 {
                     match result {
                         Ok(stream) => {
-                            let source = StreamSource::from(&stream);
+                            let source = backend::stream_source(&self.backend.client(), &stream);
                             if !self.audio.prepare_url(
                                 self.current,
                                 request,
                                 source,
                                 self.prefs.crossfade_ms,
                             ) {
-                                self.standby_failed = true;
-                                self.standby = None;
+                                self.retry_standby();
                             }
                         }
-                        Err(_) => {
-                            self.standby_failed = true;
-                            self.standby = None;
-                        }
+                        Err(_) => self.retry_standby(),
                     }
                 }
             }
@@ -3636,15 +3921,15 @@ impl App {
         use souvlaki::{MediaControlEvent as Cmd, SeekDirection};
         let snapshot = self.audio.snapshot();
         match command {
-            Cmd::Play if !snapshot.playing && self.play_queue.current_item().is_some() => {
+            Cmd::Play if !self.wants_to_play() && self.play_queue.current_item().is_some() => {
                 self.toggle_play()
             }
-            Cmd::Pause if snapshot.playing => self.audio.set_playing(false),
+            Cmd::Pause if snapshot.playing || self.loading => self.set_playing(false),
             Cmd::Toggle if self.play_queue.current_item().is_some() => self.toggle_play(),
             Cmd::Next => self.activate(UiAction::Next),
             Cmd::Previous => self.activate(UiAction::Previous),
             Cmd::Stop => {
-                self.audio.set_playing(false);
+                self.set_playing(false);
                 self.seek(0);
             }
             Cmd::Seek(direction) | Cmd::SeekBy(direction, _) => {
@@ -3740,24 +4025,64 @@ impl App {
         }
     }
 
+    /// Lyrics are part of the page instead of being in the drawer.
+    fn shows_live_lyrics(&self) -> bool {
+        self.route == Route::NowPlaying
+            && (self.now_playing_mode == NowPlayingMode::Lyrics
+                || self.now_playing_mode == NowPlayingMode::Song
+                    && self.prefs.player_config.layout == PlayerLayout::AppleMusic)
+    }
+
+    /// Follows the music fast when it gets louder and slowly when it fades.
+    fn update_levels(&mut self, dt: f32, playing: bool) -> bool {
+        let shown = !self.hidden
+            && self.route == Route::NowPlaying
+            && self.now_playing_mode == NowPlayingMode::Song
+            && self.prefs.player_config.layout.shows_spectrum();
+        let targets = if shown && playing {
+            self.audio.spectrum()
+        } else {
+            [0.0; SPECTRUM_BANDS]
+        };
+        let mut moving = false;
+        for (level, target) in self.levels.iter_mut().zip(targets) {
+            let speed = if target > *level { 28.0 } else { 8.0 };
+            *level += (target - *level) * (1.0 - (-dt * speed).exp());
+            if *level < 0.002 && target == 0.0 {
+                *level = 0.0;
+            }
+            moving |= *level != target;
+        }
+        shown && moving
+    }
+
     fn is_live_track(&self) -> bool {
-        self.resolved_stream.as_ref().is_some_and(|stream| {
-            stream.mime_type == "application/vnd.apple.mpegurl"
-        })
+        self.resolved_stream
+            .as_ref()
+            .is_some_and(|stream| stream.mime_type == "application/vnd.apple.mpegurl")
     }
 
     fn track_duration(&self, snapshot: Snapshot) -> Option<u64> {
         if self.is_live_track() {
             return None;
         }
-        snapshot.duration_ns
+        snapshot
+            .duration_ns
             .filter(|&duration| snapshot.request == self.current && duration > 0)
-            .or_else(|| self.resolved_stream.as_ref()?.duration_ms
-                .filter(|&ms| ms > 0)
-                .map(|ms| ms.saturating_mul(1_000_000)))
-            .or_else(|| self.play_queue.current_item()?.duration_secs
-                .filter(|&secs| secs > 0)
-                .map(|secs| secs.saturating_mul(1_000_000_000)))
+            .or_else(|| {
+                self.resolved_stream
+                    .as_ref()?
+                    .duration_ms
+                    .filter(|&ms| ms > 0)
+                    .map(|ms| ms.saturating_mul(1_000_000))
+            })
+            .or_else(|| {
+                self.play_queue
+                    .current_item()?
+                    .duration_secs
+                    .filter(|&secs| secs > 0)
+                    .map(|secs| secs.saturating_mul(1_000_000_000))
+            })
     }
 
     fn build_ui_state(&mut self) -> UiViewState<'_> {
@@ -3769,39 +4094,38 @@ impl App {
         let current_item = self.play_queue.current_item().cloned();
         let has_track = current_item.is_some();
 
-        let (title, artist, album, artist_id, image, liked) =
-            if let Some(item) = &current_item {
-                let title = self
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.title.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| item.title.clone());
-                let artist = self
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.artist.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| item.artist.clone());
-                let album = self
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.album.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| item.album.clone());
-                let img = self.artwork.request_thumb(item.thumbnail_url.as_deref());
-                let liked = self.prefs.is_liked(&item.id);
-                (title, artist, album, item.artist_id.clone(), img, liked)
-            } else {
-                (
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    None,
-                    None,
-                    false,
-                )
-            };
+        let (title, artist, album, artist_id, image, liked) = if let Some(item) = &current_item {
+            let title = self
+                .metadata
+                .as_ref()
+                .and_then(|m| m.title.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| item.title.clone());
+            let artist = self
+                .metadata
+                .as_ref()
+                .and_then(|m| m.artist.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| item.artist.clone());
+            let album = self
+                .metadata
+                .as_ref()
+                .and_then(|m| m.album.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| item.album.clone());
+            let img = self.artwork.request_thumb(item.thumbnail_url.as_deref());
+            let liked = self.prefs.is_liked(&item.id);
+            (title, artist, album, item.artist_id.clone(), img, liked)
+        } else {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+                false,
+            )
+        };
 
         let mut codec_badge = snapshot.format_badge();
         if codec_badge.is_empty()
@@ -3810,20 +4134,47 @@ impl App {
             codec_badge = stream.badge_text();
         }
 
+        let disliked = current_item
+            .as_ref()
+            .is_some_and(|item| self.prefs.is_disliked(&item.id));
+        let next_track = if self.route == Route::NowPlaying {
+            self.play_queue
+                .next(false)
+                .filter(|&next| Some(next) != self.play_queue.current)
+                .and_then(|next| self.play_queue.items.get(next))
+                .map(|item| item.to_ui_track(&mut self.artwork))
+        } else {
+            None
+        };
         let playback = UiPlayback {
+            id: current_item
+                .as_ref()
+                .map(|item| item.id.clone())
+                .unwrap_or_default(),
             title,
             artist,
             album,
             artist_id,
             image,
-            playing: snapshot.playing,
+            // Do not flicker to paused while the next song opens.
+            playing: if self.loading {
+                self.want_playing
+            } else {
+                snapshot.playing
+            },
             buffering: self.loading || snapshot.buffering,
-            position_ns: snapshot.position_ns,
+            position_ns: if self.loaded && self.pending_seek.is_none() {
+                snapshot.position_ns
+            } else {
+                self.prefs.position_ns
+            },
             duration_ns: self.track_duration(snapshot).unwrap_or(0),
             live: self.is_live_track(),
             volume: self.prefs.volume,
-            muted: snapshot.muted,
+            muted: self.audio.is_muted(),
             liked,
+            disliked,
+            buffered: snapshot.buffered,
             repeat_mode: self.play_queue.repeat_mode_u8(),
             codec_badge,
             mode: self.now_playing_mode,
@@ -3834,7 +4185,12 @@ impl App {
             self.route,
             Route::Tab(NavTab::Library) | Route::LibrarySection(_)
         ) {
-            self.local_library_items()
+            let items = if self.route == Route::LibrarySection(LibraryFilter::Downloaded) {
+                self.downloaded_items()
+            } else {
+                self.local_library_items()
+            };
+            items
                 .into_iter()
                 .map(|item| item.to_ui_track(&mut self.artwork))
                 .collect()
@@ -3956,7 +4312,7 @@ impl App {
             sidebar_collapsed: self.prefs.sidebar_collapsed,
             can_go_back: !self.back_stack.is_empty(),
             can_go_forward: !self.forward_stack.is_empty(),
-            greeting: String::from("Good evening"),
+            greeting: String::from(library::greeting()),
             show_ytm_banner: self.prefs.show_ytm_banner && !account.signed_in,
             home_chips: &self.home_chips,
             active_home_chip: self.active_home_chip,
@@ -3978,7 +4334,7 @@ impl App {
             liked_tracks: &self.liked_tracks,
             recently_played_tracks: &self.recently_played_tracks,
             liked_count: self.liked_tracks.len().max(self.prefs.liked_ids.len()),
-            downloaded_count: self.prefs.queue.paths().len(),
+            downloaded_count: self.prefs.downloads.len() + self.prefs.queue.paths().len(),
             search_query: self.search_query.clone(),
             search_focused: self.search_focused,
             search_filter: self.search_filter,
@@ -4002,7 +4358,8 @@ impl App {
             context_menu: self.context_menu.clone(),
             glass_config: self.prefs.glass_config,
             background_config: self.prefs.background_config,
-            has_custom_background: self.custom_background.is_some() || self.prefs.custom_bg_path.is_some(),
+            has_custom_background: self.custom_background.is_some()
+                || self.prefs.custom_bg_path.is_some(),
             background_video: self.wallpaper_player.is_some(),
             debug_terminal_open: self.diagnostics.is_open(),
             player_config: self.prefs.player_config,
@@ -4012,7 +4369,7 @@ impl App {
             audio_quality: self.prefs.audio_quality,
             quality_menu_open: self.quality_menu_open,
             anim: self.anim,
-            shuffle: self.play_queue.shuffle,
+            shuffle: self.play_queue.shuffled(),
             scroll_y: self.scroll_y,
             drawer_scroll_y: self.drawer_scroll_y,
             hover: self.hover.clone(),
@@ -4020,6 +4377,15 @@ impl App {
             preview_seek,
             status: self.status.clone(),
             loading: self.loading,
+            downloads: Some(&self.download_states),
+            next_track,
+            levels: &self.levels,
+            layout_menu_open: self.layout_menu_open,
+            sleep_label: self.sleep.label(Instant::now()),
+            autoplay: self.prefs.autoplay,
+            hide_recommended_albums: self.prefs.hide_recommended_albums,
+            hidden_count: self.prefs.hidden.len(),
+            max_fps: self.prefs.max_fps,
         }
     }
 
@@ -4066,6 +4432,7 @@ impl App {
             });
         let active_video_rect = if self.context_menu.is_none()
             && !self.quality_menu_open
+            && !self.layout_menu_open
             && self.playlist_picker_track_id.is_none()
         {
             metrics.video_rect
@@ -4093,6 +4460,7 @@ impl App {
             self.video_embed = None;
         }
 
+        let refresh_rate = self.refresh_rate();
         let Some(renderer) = self.renderer.as_mut() else {
             if self.bootstrap.is_none() {
                 self.bootstrap = Bootstrap::new(Arc::clone(&window)).ok();
@@ -4122,6 +4490,8 @@ impl App {
             self.mood_bench
                 .record_gpu_upload(upload_start.elapsed().as_micros() as u64, uploaded);
         }
+        let unlocked = f64::from(self.prefs.max_fps) > refresh_rate + 1.0;
+        renderer.set_unlocked(unlocked);
         let drawing = Instant::now();
         let draw_result = renderer.draw(&self.scene);
         let draw_duration = drawing.elapsed();
@@ -4300,30 +4670,10 @@ impl ApplicationHandler<Event> for App {
             Event::Audio(yt_reflect_audio::Event::Failed { request, message })
                 if request == self.current =>
             {
-                diagnostics::record(format_args!("Audio failed for request {request}"));
-                let is_403 = message.contains("403") || message.contains("Forbidden");
-                if is_403
-                    && self.stream_retry_offset < 5
-                    && let Some(item) = self.play_queue.current_item()
-                    && let TrackSource::YouTube { video_id, .. } = &item.source
-                {
-                    let live_pos = self.audio.snapshot().position_ns;
-                    if live_pos > 0 {
-                        self.prefs.position_ns = live_pos;
-                    }
-                    self.stream_retry_offset += 1;
-                    self.status = Some("Switching audio stream...".into());
-                    self.backend.resolve_stream(
-                        request,
-                        false,
-                        video_id.clone(),
-                        audio_quality_mode(self.prefs.audio_quality),
-                        self.stream_retry_offset,
-                    );
-                } else {
-                    self.loading = false;
-                    self.status = Some(message);
-                }
+                diagnostics::record(format_args!(
+                    "Audio failed for request {request}: {message}"
+                ));
+                self.recover_current(message);
             }
             Event::Audio(yt_reflect_audio::Event::Failed { request, .. })
                 if self
@@ -4331,8 +4681,7 @@ impl ApplicationHandler<Event> for App {
                     .as_ref()
                     .is_some_and(|next| next.request == request) =>
             {
-                self.standby_failed = true;
-                self.standby = None;
+                self.retry_standby();
             }
             Event::LocalMedia {
                 request,
@@ -4499,7 +4848,7 @@ impl ApplicationHandler<Event> for App {
                     if let Some(renderer) = &mut self.renderer {
                         renderer.resize(size.width, size.height);
                     }
-                    self.redraw();
+                    window.request_redraw();
                 }
             }
             WindowEvent::Occluded(hidden) => {
@@ -4561,25 +4910,9 @@ impl ApplicationHandler<Event> for App {
                 ..
             } => {
                 let target = hit_at(&self.hits, self.cursor[0], self.cursor[1]);
-                let track_id = match target {
-                    Some(UiAction::PlayTrack { id, .. }) => Some(id),
-                    Some(UiAction::OpenCard {
-                        kind: UiItemKind::Song | UiItemKind::Radio,
-                        id,
-                    })
-                    | Some(UiAction::PlayCard {
-                        kind: UiItemKind::Song | UiItemKind::Radio,
-                        id,
-                    }) => Some(id),
-                    Some(UiAction::PlayQueueTrack(idx)) => {
-                        self.play_queue.items.get(idx).map(|item| item.id.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(id) = track_id {
-                    self.open_context_menu_for(id, self.cursor[0], self.cursor[1]);
-                } else {
-                    self.context_menu = None;
+                match target.and_then(|target| self.menu_for(&target)) {
+                    Some(menu) => self.activate(menu),
+                    None => self.context_menu = None,
                 }
                 self.redraw();
             }
@@ -4596,6 +4929,12 @@ impl ApplicationHandler<Event> for App {
                     .cloned();
                 let target = hit_at(&self.hits, self.cursor[0], self.cursor[1]);
                 if state == ElementState::Pressed {
+                    if !matches!(
+                        target,
+                        Some(UiAction::SetPlayerLayout(_) | UiAction::ToggleLayoutMenu)
+                    ) {
+                        self.layout_menu_open = false;
+                    }
                     if !matches!(target, Some(UiAction::FocusSearch)) {
                         self.search_focused = false;
                     }
@@ -4646,7 +4985,9 @@ impl ApplicationHandler<Event> for App {
                     .iter()
                     .rev()
                     .find(|h| h.bounds.contains(self.cursor[0], self.cursor[1]))
-                    .is_some_and(|h| matches!(h.action, UiAction::Volume(_) | UiAction::ToggleMute));
+                    .is_some_and(|h| {
+                        matches!(h.action, UiAction::Volume(_) | UiAction::ToggleMute)
+                    });
                 if over_volume {
                     let raw_y = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y,
@@ -4663,8 +5004,11 @@ impl ApplicationHandler<Event> for App {
                     MouseScrollDelta::LineDelta(_, y) => -y * 72.0,
                     MouseScrollDelta::PixelDelta(p) => -(p.y as f32) * 1.25,
                 };
-                let over_drawer = self.drawer != DrawerTab::None
-                    && self.cursor[0] >= self.window_logical[0] - 460.0;
+                let over_drawer = if self.drawer == DrawerTab::None {
+                    self.shows_live_lyrics()
+                } else {
+                    self.cursor[0] >= self.window_logical[0] - 460.0
+                };
                 if over_drawer {
                     let next_target = (self.drawer_scroll_spring.target + dy)
                         .clamp(0.0, self.max_drawer_scroll_y.max(0.0));
@@ -4731,7 +5075,8 @@ impl ApplicationHandler<Event> for App {
                 {
                     self.mood_bench.init_steps(&self.home_chips);
                 } else if self.started.elapsed() > Duration::from_secs(20) {
-                    self.smoke_result = Some(Err("Mood bench timed out waiting for Home chips".into()));
+                    self.smoke_result =
+                        Some(Err("Mood bench timed out waiting for Home chips".into()));
                     event_loop.exit();
                     return;
                 }
@@ -4739,8 +5084,7 @@ impl ApplicationHandler<Event> for App {
                 && Instant::now() >= next_at
             {
                 if self.mood_bench.step_index < self.mood_bench.steps.len() {
-                    let (chip, _label, wait_ms) =
-                        self.mood_bench.steps[self.mood_bench.step_index];
+                    let (chip, _label, wait_ms) = self.mood_bench.steps[self.mood_bench.step_index];
                     self.mood_bench.step_index += 1;
                     self.mood_bench.next_step_at =
                         Some(Instant::now() + Duration::from_millis(wait_ms));
@@ -4755,7 +5099,7 @@ impl ApplicationHandler<Event> for App {
             self.redraw();
         }
         let now = Instant::now();
-        let dt = (now.saturating_duration_since(self.last_frame).as_secs_f32()).clamp(0.001, 0.05);
+        let dt = (now.saturating_duration_since(self.last_frame).as_secs_f32()).min(0.05);
         self.last_frame = now;
         let snap = self.audio.snapshot();
         self.sync_discord_and_tray(&snap);
@@ -4817,8 +5161,7 @@ impl ApplicationHandler<Event> for App {
             if active_idx != self.last_lyric_idx {
                 self.last_lyric_idx = active_idx;
                 self.anim.trigger_lyrics_line_bounce();
-                if self.route == Route::NowPlaying && self.now_playing_mode == NowPlayingMode::Lyrics
-                {
+                if self.drawer == DrawerTab::None && self.shows_live_lyrics() {
                     self.drawer_scroll_spring.set_target(0.0);
                 }
             }
@@ -4834,6 +5177,7 @@ impl ApplicationHandler<Event> for App {
         let collection_animating = self.collection_ui.is_some()
             && advance_opacity(&mut self.collection_opacity, 1.0, dt / 0.24);
         let ui_animating = self.anim.tick(dt, playing);
+        let levels_animating = self.update_levels(dt, playing);
         let wallpaper_deadline = if !self.hidden
             && self.renderer.is_some()
             && self.prefs.background_config.mode == AppBackgroundMode::CustomImage
@@ -4848,7 +5192,10 @@ impl ApplicationHandler<Event> for App {
         if was_open != self.diagnostics.is_open() {
             self.redraw();
         }
-        let next_deadline = wallpaper_deadline.into_iter().chain(diagnostics_deadline).min();
+        let next_deadline = wallpaper_deadline
+            .into_iter()
+            .chain(diagnostics_deadline)
+            .min();
         let update = self.loading
             || self.search_loading
             || self.account_syncing
@@ -4858,6 +5205,7 @@ impl ApplicationHandler<Event> for App {
             || drawer_active
             || ui_animating
             || toggles_animating
+            || levels_animating
             || home_animating
             || dock_animating
             || collection_animating
@@ -4867,32 +5215,50 @@ impl ApplicationHandler<Event> for App {
             || self.mood_bench.active;
         if update {
             self.redraw();
-            let frame = self
-                .window
-                .as_ref()
-                .and_then(|w| w.current_monitor())
-                .and_then(|m| m.refresh_rate_millihertz())
-                .map_or(Duration::from_millis(16), |refresh| {
-                    Duration::from_nanos(1_000_000_000_000 / u64::from(refresh.max(24_000)))
-                });
-            let next = Instant::now()
-                + if self.hidden {
-                    Duration::from_millis(200)
-                } else {
-                    frame
-                };
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                next_deadline.map_or(next, |d| d.min(next)),
-            ));
-        } else if let Some(deadline) = next_deadline {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
         }
+        let refresh_rate = self.refresh_rate();
+        let limit = f64::from(self.prefs.max_fps);
+        // Without a limit, or with one the monitor cannot reach, presenting sets the pace.
+        let pace = (limit > 0.0 && (limit < refresh_rate - 0.5 || limit > refresh_rate + 1.0))
+            .then(|| Duration::from_secs_f64(1.0 / limit));
+        let now = Instant::now();
+        let mut wake = next_deadline;
+        let mut wake_at = |at: Instant| wake = Some(wake.map_or(at, |wake| wake.min(at)));
+        if let Some(at) = self.retry_at {
+            wake_at(at);
+        }
+        if self.hidden {
+            if update {
+                wake_at(now + Duration::from_millis(200));
+            }
+        } else if self.dirty.get() {
+            match pace {
+                Some(_) if now < self.next_frame => wake_at(self.next_frame),
+                _ => {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                        self.dirty.set(false);
+                    }
+                    let interval =
+                        pace.unwrap_or_else(|| Duration::from_secs_f64(1.0 / refresh_rate));
+                    // Keep the rhythm, unless a frame came late.
+                    self.next_frame = if now < self.next_frame + interval {
+                        self.next_frame + interval
+                    } else {
+                        now + interval
+                    };
+                    if update {
+                        wake_at(self.next_frame);
+                    }
+                }
+            }
+        }
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.checkpoint();
+        self.saver.finish();
         diagnostics::record(format_args!("YT-Reflect session ended"));
         if self.ephemeral {
             self.wallpaper_player = None;
@@ -4932,6 +5298,7 @@ fn is_slider_action(action: &UiAction) -> bool {
             | UiAction::SetBackgroundParam(..)
             | UiAction::SetLyricsSize(_)
             | UiAction::SetEqBand { .. }
+            | UiAction::MaxFpsSlider(_)
     )
 }
 
@@ -4940,6 +5307,7 @@ fn slider_action_with_fraction(template: &UiAction, fraction: f32) -> UiAction {
     match template {
         UiAction::Seek(_) => UiAction::Seek(f),
         UiAction::Volume(_) => UiAction::Volume(f),
+        UiAction::MaxFpsSlider(_) => UiAction::MaxFpsSlider(f),
         UiAction::SetGlassParam { param, .. } => UiAction::SetGlassParam {
             param: *param,
             value: f,
@@ -5303,22 +5671,7 @@ fn launch(args: Vec<OsString>) -> Result<(), String> {
         app.route = Route::NowPlaying;
     }
     if let Some(video_id) = options.initial_play {
-        let thumb = format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg");
-        app.play_single_track(QueueItem {
-            id: video_id.clone(),
-            source: TrackSource::YouTube {
-                video_id,
-                playlist_id: None,
-            },
-            title: String::from("Loading track..."),
-            artist: String::new(),
-            artist_id: None,
-            album: String::new(),
-            duration_secs: None,
-            thumbnail_url: Some(thumb),
-            explicit: false,
-            is_video: false,
-        });
+        app.play_single_track(QueueItem::from_video_id(&video_id));
     }
     if let Some(query) = options.initial_search {
         app.active_tab = NavTab::Search;
