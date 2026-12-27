@@ -23,6 +23,7 @@ const MAX_QUADS: usize = 16384;
 const MAX_GLASS: usize = 64;
 const MAX_EDGE_BLURS: usize = 8;
 const BLUR_STAGES: usize = 5;
+const IDLE_COPY_FRAMES: u32 = 30;
 const THUMB_ATLAS: u32 = 4096;
 const THUMB_GRID: u32 = 16;
 const THUMB_CELL: u32 = THUMB_ATLAS / THUMB_GRID;
@@ -1466,6 +1467,9 @@ impl Renderer {
         if keep && self.targets.composition.is_none() {
             self.targets.composition = Some(Composition::new(&self.assets(), &self.config));
             self.targets.cache.stale_frame = Some(full);
+        }
+        if self.targets.cache.busy > IDLE_COPY_FRAMES {
+            self.targets.composition = None;
         }
         let history = self.targets.composition.as_ref().filter(|_| keep);
         let area = if keep {
