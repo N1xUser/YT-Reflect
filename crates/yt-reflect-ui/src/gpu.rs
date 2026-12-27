@@ -1334,6 +1334,9 @@ impl Renderer {
             self.targets.composition = Some(Composition::new(&self.assets(), &self.config));
         }
         let history = &mut self.targets.composition;
+        let covered = scene.edge_blurs.iter().zip(edge_clips).any(|(blur, clip)| {
+            clip == Some(full) && blur.strength >= 1.0 && blur.direction == 0.0
+        });
         let mut all_clips = [None; MAX_GLASS + MAX_EDGE_BLURS];
         all_clips[..MAX_GLASS].copy_from_slice(&clips);
         all_clips[MAX_GLASS..].copy_from_slice(&edge_clips);
@@ -1356,9 +1359,11 @@ impl Renderer {
             };
             let mut pass = color_pass(&mut render, target, load);
             pass.set_scissor_rect(rx, ry, rw, rh);
-            pass.set_pipeline(&self.surface_pipeline);
-            pass.set_bind_group(0, &self.targets.present_group, &[]);
-            pass.draw(0..3, 0..1);
+            if !covered {
+                pass.set_pipeline(&self.surface_pipeline);
+                pass.set_bind_group(0, &self.targets.present_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
             if !scene.edge_blurs.is_empty() {
                 pass.set_pipeline(&self.edge_blur_pipeline);
                 for (i, clip) in edge_clips.into_iter().enumerate() {
