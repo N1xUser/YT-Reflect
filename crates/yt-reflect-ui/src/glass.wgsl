@@ -86,6 +86,11 @@ fn up(v: VertexOut) -> @location(0) vec4<f32> {
     return smooth_level(v.uv, u.lighting.x * 0.7);
 }
 
+@fragment
+fn wipe() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
 fn sdf(p: vec2<f32>) -> f32 {
     let top = select(u.radii.x, u.radii.y, p.x >= 0.0);
     let bottom = select(u.radii.w, u.radii.z, p.x >= 0.0);
