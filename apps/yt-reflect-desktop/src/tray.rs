@@ -432,7 +432,7 @@ mod imp {
                     }
                     let mut icon = LoadImageW(
                         h_instance,
-                        1usize as *const u16,
+                        std::ptr::without_provenance(1),
                         IMAGE_ICON,
                         0,
                         0,

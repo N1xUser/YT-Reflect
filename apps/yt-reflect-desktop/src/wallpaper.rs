@@ -578,8 +578,10 @@ mod tests {
         image::RgbImage::new(2000, 1000).save(&source).unwrap();
         let image = copy_image(&source, File::create(&copy).unwrap()).unwrap();
         assert_eq!(image.rgba.dimensions(), (1366, 683));
-        let mut prefs = Preferences::default();
-        prefs.custom_bg_path = Some(copy);
+        let mut prefs = Preferences {
+            custom_bg_path: Some(copy),
+            ..Default::default()
+        };
         prefs.background_config.mode = AppBackgroundMode::CustomImage;
         prefs.background_config.playback = BackgroundPlayback::PingPong;
         prefs.background_config.vignette = 0.7;

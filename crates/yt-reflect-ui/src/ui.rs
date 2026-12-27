@@ -4278,7 +4278,7 @@ fn compose_settings(
             compose_settings_equalizer(scene, hits, x0, y, inner_w, viewport_h, state, pal)
         }
         SettingsTab::Discord => {
-            compose_settings_discord(scene, hits, x0, y, inner_w, viewport_h, state, pal)
+            compose_settings_discord(scene, hits, [x0, y], inner_w, viewport_h, state, pal)
         }
     }
 }
@@ -5669,15 +5669,14 @@ fn compose_settings_equalizer(
     }
     y += 54.0;
 
-    y = compose_output_device_picker(scene, hits, x0, y, max_w, viewport_h, state, pal);
+    y = compose_output_device_picker(scene, hits, [x0, y], max_w, viewport_h, state, pal);
     y + 24.0
 }
 
 fn compose_output_device_picker(
     scene: &mut Scene,
     hits: &mut Vec<Hit>,
-    x0: f32,
-    mut y: f32,
+    [x0, mut y]: [f32; 2],
     max_w: f32,
     viewport_h: f32,
     state: &UiViewState,
@@ -5755,8 +5754,7 @@ fn compose_output_device_picker(
 fn compose_settings_discord(
     scene: &mut Scene,
     hits: &mut Vec<Hit>,
-    x0: f32,
-    mut y: f32,
+    [x0, mut y]: [f32; 2],
     inner_w: f32,
     viewport_h: f32,
     state: &UiViewState,
@@ -5862,7 +5860,7 @@ fn compose_settings_discord(
     }
     y += 42.0;
 
-    y = compose_output_device_picker(scene, hits, x0, y, max_w, viewport_h, state, pal);
+    y = compose_output_device_picker(scene, hits, [x0, y], max_w, viewport_h, state, pal);
     y + 24.0
 }
 
