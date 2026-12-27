@@ -6,7 +6,7 @@ Este archivo es la bitácora de trabajo. Leer primero el apartado de relevo y el
 
 - Punto de partida del 27 de diciembre de 2026, rama `steady-streaming-and-player-layouts`, commit `21d6c68`. El único cambio inicial era la eliminación de `plan.md`. El usuario pidió expresamente crear aquí este plan nuevo.
 - Línea base completada y publicada al usuario antes de cambiar la producción. Consultar la bitácora para el estado actual.
-- El último cambio de producción es 7b56e76. Los resultados verificados están al final. Las próximas investigaciones están separadas del trabajo completado. No volver a aplicar la caché, la paginación o la selección de adaptadores.
+- El último cambio de producción es 476781f. Los resultados verificados están al final, en las secciones Cierre y Segunda sesión. Las próximas investigaciones están separadas del trabajo completado. No volver a aplicar la caché, la paginación o la selección de adaptadores.
 - Entorno disponible. Windows, PowerShell, Rust y Cargo 1.98.1, edición 2024, winit 0.30, wgpu 29.0.4 según Cargo.lock, Python 3.14 con Pillow y NumPy. El sistema enumera Intel UHD Graphics 31.0.101.4146 y NVIDIA GeForce RTX 3050 6GB Laptop GPU 32.0.16.2147. Comprobar cuál elige wgpu en cada serie.
 - Al retomar, ejecutar `git status --short -uall`, `git log -12 --oneline` y leer el final de este archivo. Revisar cambios parciales antes de ejecutar generadores. Los resultados locales viven en `target` y pueden faltar en otra máquina. Conservar las referencias originales. Si faltan, usar `python tools/glass/prepare.py original` para regenerar las fuentes de 21d6c68 en la copia de laboratorio y repetir después en el mismo equipo, con las mismas fuentes, versión del controlador, adaptador y escala.
 - No usar git push. No consultar ni modificar bases de datos. No incluir emojis ni comentarios en el código. Mantener al margen cambios ajenos. Ninguna publicación externa. No cambiar características, disposición, audio, red, preferencias, interfaz de línea de comandos ni valores predeterminados. No añadir modos de baja calidad. Conservar el comportamiento de todos los ajustes, muelles, velocidad de reproducción visual, límites de FPS y efectos ópticos.
@@ -187,6 +187,44 @@ Los draws iniciales por escena principal eran 24, 23, 12 y 26. En régimen estab
 ### Pendientes reales para otra sesión
 
 - [ ] Reducir más la memoria. No se logró el 50 %. Investigar la residencia de miniaturas fuera de pantalla y medir también CPU, RAM, latencia de scroll y fallos de caché antes de aceptar un intercambio. Revisar la reserva por bloques de wgpu. No asumir que una reducción lógica baja la reserva.
-- [ ] Mejorar el coste cuando cambia toda la base. El caso de fondo alternante invalida la caché por diseño. En WARP el pase de base consume 59,6 ms de 126,7 ms. Medir el ritmo real con un vídeo local autorizado y escenas con desplazamiento de letras, animación de navegación y hover continuo.
+- [x] Mejorar el coste con contenido en movimiento. Ver Segunda sesión. Queda abierto el caso en que cambia toda la ventana, como scroll y vídeo de fondo, con mejoras de 5 a 10 % por frame. Falta medirlo con un vídeo local real y con la decodificación incluida.
+- [ ] Vulkan en Intel. 15 píxeles de Motion-Hover, Motion-Songs, Motion-Video y Settings-PlayerLyrics se desvían entre 3 y 7/255 frente a 21d6c68. Ya ocurría en 0b9f8b9 y los valores no cambiaron en la segunda sesión. Buscar el commit anterior que los introdujo.
 - [ ] Comprobar hardware antiguo físico, OpenGL ES nativo y llvmpipe en otro equipo. OpenGL 4.6 de Windows no acredita GLES nativo. La prueba de límites fue a 1280 × 820. No se implementó división en baldosas para superficies o imágenes individuales mayores que el límite del dispositivo. Probar también agotamiento de páginas de glifos en una sola composición y alta densidad de pantalla.
 - [ ] Si vuelve a fallar la prueba de seek, conservar el log y tratarlo en una tarea de audio autorizada por separado. No se cambió el motor de audio.
+
+## Segunda sesión | Contenido en movimiento
+
+La primera serie medía sobre todo escenas donde solo avanza el progreso. 00aea8c agrega ocho escenas de 45 frames con seis capturas cada una. Son scroll de Home y de canciones, hover deslizante, letras con cambio de línea, vinilo, ReflectPulse y ReflectGlass con niveles de audio variables, y vídeo de fondo de 1024 × 1024 a 30 imágenes por segundo con interfaz a 60. `GLASS_ONLY=Motion` limita la corrida a ellas. La columna cpu del CSV es el tiempo de Renderer::draw en perfil dev y no sirve como tiempo de producción.
+
+### Cambios conservados
+
+- 97edb1e y 476781f. Los glifos desenfocados se calculan una vez en CPU y se guardan en el atlas. La primera versión de 8 bits se desviaba 4/255 y con raíz cuadrada aún fallaba en 15 píxeles en OpenGL. Se guardan 16 bits en dos mitades R8 contiguas y se reproduce la fracción de 8 bits del filtrado bilineal.
+- c4c218a. No se dibuja la base nítida si un blur opaco cubre toda la ventana.
+- edb16e3. El daño se propaga por base, pirámide, vidrio escalado y composición con márgenes por tap, bilineal y lente. Los paneles se comparan uno a uno. Con dos frames seguidos que cambian más de tres cuartos de la ventana se dibuja directo a la superficie.
+- d2f9d9d y el commit siguiente. El interior del vidrio compuesto sale antes del cálculo de borde y las sombras omiten la zona tapada por un panel opaco.
+- La composición se libera tras 30 frames seguidos de movimiento a ventana completa.
+
+### Ensayos descartados
+
+- Kernel de glifo separable por píxel. Solo 4 % menos en letras.
+- Fundir el oscurecido con el fondo en un solo quad. Ahorraba unos 145 µs, pero se desvía 13/255 porque el original cuantiza a 8 bits lineales entre ambas capas. Reproducir ese redondeo en el shader dejó 22 664 píxeles fuera en Wallpaper-75-0.
+
+### Resultados
+
+Media de GPU en µs de los frames 10 a 44, porque vídeo alterna frames caros y baratos. Columnas 21d6c68, 0b9f8b9 y 476781f para Intel UHD en DX12. Original y final para el resto.
+
+| Escena | Intel DX12 | NVIDIA OpenGL | WARP ms |
+|---|---:|---:|---:|
+| Scroll Home | 1095 → 1071 → 1005 | 650 → 292 | 67,9 → 63,4 |
+| Scroll canciones | 870 → 850 → 789 | 360 → 252 | 54,5 → 47,4 |
+| Hover | 1085 → 1022 → 327 | 711 → 91 | 81,6 → 10,5 |
+| Letras | 2649 → 2169 → 490 | 788 → 114 | 111,1 → 21,4 |
+| ReflectPulse | 1310 → 1328 → 587 | 710 → 197 | 105,8 → 29,2 |
+| ReflectGlass | 1816 → 1793 → 1356 | 787 → 362 | 106,9 → 74,2 |
+| Vídeo de fondo | 1475 → 969 → 880 | 826 → 246 | 118,7 → 53,0 |
+
+- Vinilo no cambió de forma apreciable frente a 0b9f8b9. Su mediana pasó de 413 a 395 µs y la media final de 571 incluye frames atípicos.
+- Desviación máxima frente a 21d6c68. Intel DX12 1/255 en 158 PNG. OpenGL y WARP 2/255 en 158 PNG cada uno. Vulkan conserva los 15 píxeles anotados en pendientes, con los mismos valores que 0b9f8b9, y ninguno nuevo.
+- Memoria. Letras sube de 22,28 a 23,03 MiB por las máscaras. ReflectPulse pasa de 18,28 a 23,03 y ReflectGlass de 20,53 a 25,29 MiB porque ahora conservan la composición durante la animación. El máximo de las escenas estáticas no cambia salvo Letras, y Wallpaper-75, que sube de 23,53 a 28,29 MiB en su primer frame.
+- 68 pruebas aprobadas y 5 ignoradas, Clippy limpio y cero draws en reposo visible, minimizado y oculto en la aplicación. Ver target/glass2-tests.log, target/glass2-clippy.log y target/idle-motion.log.
+- Corridas. m-orig, m-head y m-final2 en Intel. m-gl-orig, m-gl2, m-vulkan-orig, m-vk2, m-warp-orig y m-warp2 para los tiempos del resto. full-gl, full-vulkan y full-warp con sus -orig para las 158 capturas.
