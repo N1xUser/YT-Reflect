@@ -294,7 +294,40 @@ pub struct Renderer {
     present_modes: Vec<wgpu::PresentMode>,
 }
 
+#[derive(Default)]
+struct FrameCache {
+    background: Option<Color>,
+    base: Vec<u8>,
+    blur_tap: Option<f32>,
+    scaled: Vec<u8>,
+    scaled_clips: Vec<Option<[u32; 4]>>,
+}
+
+impl FrameCache {
+    fn update_base(&mut self, color: Color, quads: &[Quad]) -> bool {
+        let bytes = bytemuck::cast_slice(quads);
+        if self.background == Some(color) && self.base == bytes {
+            return false;
+        }
+        self.base.clear();
+        self.base.extend_from_slice(bytes);
+        self.background = Some(color);
+        self.blur_tap = None;
+        true
+    }
+
+    fn update_blur(&mut self, tap: f32) -> bool {
+        if self.blur_tap == Some(tap) {
+            return false;
+        }
+        self.blur_tap = Some(tap);
+        self.scaled.clear();
+        true
+    }
+}
+
 struct Targets {
+    cache: FrameCache,
     scene: TextureView,
     glass_color: TextureView,
     glass_composite_group: BindGroup,
@@ -693,6 +726,7 @@ impl Renderer {
     }
 
     pub fn set_background_image(&mut self, art: Option<&ArtworkPixels>) {
+        self.targets.cache.background = None;
         if let Some(art) = art {
             let dim = art.rgba.dimensions();
             let reuse = self.has_wallpaper && self.wallpaper_dimensions == [dim.0, dim.1];
@@ -753,6 +787,7 @@ impl Renderer {
     }
 
     pub fn upload_image(&mut self, id: TextureId, pixels: &ArtworkPixels) {
+        self.targets.cache.background = None;
         if self.thumbs.upload(&self.device, &self.queue, id, pixels) {
             self.rebind_scene();
         }
@@ -787,6 +822,7 @@ impl Renderer {
     }
 
     pub fn artwork(&mut self, art: Option<&ArtworkPixels>) {
+        self.targets.cache.background = None;
         if let Some(art) = art {
             let dim = art.rgba.dimensions();
             self.artwork = texture(
@@ -984,6 +1020,7 @@ impl Renderer {
         if let Some(filter) = &mut self.wallpaper_filter
             && (filter.dirty || filter.sigma != sigma)
         {
+            self.targets.cache.background = None;
             for i in 0..2 {
                 full_pass(
                     &mut render,
@@ -999,6 +1036,7 @@ impl Renderer {
 
         self.quads.clear();
         let glyph_height = self.glyphs.height();
+        let generation = self.atlas.generation;
         self.collect_elements(&scene.base_elements, scale);
         let base_end = self.quads.len() as u32;
         for glass in scene.glass.iter().take(MAX_GLASS) {
@@ -1022,6 +1060,9 @@ impl Renderer {
         let shadow_end = self.quads.len() as u32;
         self.collect_elements(&scene.elements, scale);
         let overlay_end = self.quads.len() as u32;
+        if generation != self.atlas.generation {
+            self.targets.cache.background = None;
+        }
         if glyph_height != self.glyphs.height() {
             self.rebind_scene();
         }
@@ -1040,7 +1081,8 @@ impl Renderer {
             b: f64::from(scene.background[2]),
             a: 1.0,
         };
-        {
+        let cache = &mut self.targets.cache;
+        if cache.update_base(scene.background, &self.quads[..base_end as usize]) {
             let mut pass = pass_with_clear(&mut render, &self.targets.scene, bg);
             if base_end > 0 {
                 pass.set_pipeline(&self.base_rectangle_pipeline);
@@ -1049,7 +1091,9 @@ impl Renderer {
                 pass.draw(0..6, 0..base_end);
             }
         }
-        if !scene.glass.is_empty() || !scene.edge_blurs.is_empty() {
+        if (clips.iter().any(Option::is_some) || edge_clips.iter().any(Option::is_some))
+            && cache.update_blur(tap)
+        {
             for (i, target) in self.targets.blur.iter().enumerate() {
                 let blur = if i < 3 {
                     &self.blur_down
@@ -1071,7 +1115,13 @@ impl Renderer {
             .iter()
             .flatten()
             .any(|&[_, _, w, h]| !is_small_glass(w, h));
-        if has_scaled_glass {
+        let materials =
+            &self.optics_upload[stride..stride * (1 + scene.glass.len().min(MAX_GLASS))];
+        if has_scaled_glass && (cache.scaled != materials || cache.scaled_clips != clips) {
+            cache.scaled_clips.clear();
+            cache.scaled_clips.extend_from_slice(&clips);
+            cache.scaled.clear();
+            cache.scaled.extend_from_slice(materials);
             let [glass_w, glass_h] = self.targets.glass_size;
             let mut pass = pass_with_clear(
                 &mut render,
@@ -1734,6 +1784,7 @@ impl Targets {
         let present_group = assets.scene_group(&scene);
         let glass_composite_group = assets.glass_group(&glass_color, &empty_view);
         Self {
+            cache: FrameCache::default(),
             scene,
             glass_color,
             glass_composite_group,
@@ -1931,6 +1982,22 @@ fn full_pass(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refresh_blur_after_a_frame_without_glass() {
+        let mut cache = super::FrameCache::default();
+        let color = [0.0; 4];
+        assert!(cache.update_base(color, &[]));
+        assert!(cache.update_blur(0.9));
+        assert!(!cache.update_base(color, &[]));
+        assert!(!cache.update_blur(0.9));
+        assert!(cache.update_blur(1.2));
+        assert!(cache.update_base([1.0; 4], &[]));
+        assert!(!cache.update_base([1.0; 4], &[]));
+        assert!(cache.update_blur(1.2));
+        cache.background = None;
+        assert!(cache.update_base([1.0; 4], &[]));
+    }
+
     #[test]
     fn shaders_parse_and_validate() {
         for source in [include_str!("scene.wgsl"), include_str!("glass.wgsl")] {

@@ -138,3 +138,6 @@ El instrumento usa el perfil dev y 16 MiB de pila para el ejecutable de medició
 Intel UHD DX12, 1280 × 820, DPI 1, BGRA8 sRGB, 52,083332 ns por tick. Base de 26,281 MiB en texturas propias de las cuatro escenas principales. Atlas de miniaturas 16 MiB, portada 2,25 MiB, glifos 1 MiB, base 4 198 400 bytes, vidrio escalado 2 361 600, pirámide 776 160, logo 36 864 y dos texturas vacías de 4 bytes. El fondo añade 3 MiB. Informe del asignador al final con instrumentación de 39 387 136 bytes asignados y 75 628 544 reservados. No se midió residencia física.
 
 ### Cambios y verificaciones posteriores
+
+- 6ea3975 verificado. 110 imágenes idénticas, tests aprobados y mismos dos errores de Clippy. Evidencia en target/glass/6ea3975 y target/6ea3975-*.log.
+- 1.2 en validación. Se compara la base ya transformada, se conserva la pirámide por tap y se compara la óptica del vidrio escalado con sus recortes. Las sustituciones de imagen, el reciclaje de glifos y los cambios de fondo invalidan la base. Ver corrida cache.

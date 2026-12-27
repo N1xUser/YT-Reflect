@@ -34,6 +34,7 @@ struct Glyph {
 }
 
 pub struct TextAtlas {
+    pub generation: u64,
     bold: Arc<Font>,
     regular: Arc<Font>,
     fallback_paths: Vec<PathBuf>,
@@ -59,6 +60,7 @@ impl TextAtlas {
             fallbacks,
             fallback_by_char: HashMap::new(),
             glyphs: HashMap::new(),
+            generation: 0,
             x: 1,
             y: 1,
             row: 0,
@@ -144,6 +146,7 @@ impl TextAtlas {
             self.row = 0;
         }
         if self.y + h + 4 >= ATLAS {
+            self.generation = self.generation.wrapping_add(1);
             self.glyphs.clear();
             self.x = 2;
             self.y = 2;
