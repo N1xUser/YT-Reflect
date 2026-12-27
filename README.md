@@ -111,6 +111,63 @@ Expand the floating bottom dock into a full-screen Now Playing view with blurred
   </tr>
 </table>
 
+### Nine Player Layouts
+
+Change the look of Now Playing at any time from the button in its top right corner, or in **Settings > Player & Lyrics**. Your choice is remembered.
+
+<p align="center">
+  <img src="docs/screenshots/12_player_layouts.png" alt="Now Playing Layout Menu" width="90%" />
+</p>
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <img src="docs/screenshots/13_layout_classic.png" alt="Reflect Classic Player Layout" width="100%" />
+      <p align="center"><strong>Reflect Classic</strong><br />The default. Artwork above the controls, over a blurred copy of the cover.</p>
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/screenshots/14_layout_modern.png" alt="Reflect Modern Player Layout" width="100%" />
+      <p align="center"><strong>Reflect Modern</strong><br />The artwork fills one side and melts into the page, with the controls beside it.</p>
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/screenshots/15_layout_glass.png" alt="Reflect Glass Player Layout" width="100%" />
+      <p align="center"><strong>Reflect Glass</strong><br />One big pane of Liquid Glass, with a spectrum above the title and a glow behind it that follow the song.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <img src="docs/screenshots/16_layout_pulse.png" alt="Reflect Pulse Player Layout" width="100%" />
+      <p align="center"><strong>Reflect Pulse</strong><br />Round artwork that beats with the bass, inside a ring of frequency bars.</p>
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/screenshots/17_layout_apple_music.png" alt="Apple Music Player Layout" width="100%" />
+      <p align="center"><strong>Apple Music</strong><br />Artwork and controls on the left, live lyrics scrolling on the right.</p>
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/screenshots/18_layout_large_artwork.png" alt="Large Artwork Player Layout" width="100%" />
+      <p align="center"><strong>Large Artwork</strong><br />The classic arrangement with a bigger cover.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <img src="docs/screenshots/19_layout_full_bleed.png" alt="Full Bleed Player Layout" width="100%" />
+      <p align="center"><strong>Full Bleed</strong><br />The artwork fills the whole window behind the controls.</p>
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/screenshots/20_layout_vinyl.png" alt="Vinyl Disc Player Layout" width="100%" />
+      <p align="center"><strong>Vinyl Disc</strong><br />The cover becomes a spinning record.</p>
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/screenshots/21_layout_compact.png" alt="Compact Player Layout" width="100%" />
+      <p align="center"><strong>Compact</strong><br />Everything gathered in a small glass card.</p>
+    </td>
+  </tr>
+</table>
+
+`Reflect Modern`, `Reflect Glass`, and `Apple Music` place their content side by side in wide windows and switch to a single column in narrow ones. `Apple Music` shows the lyrics panel when the song has lyrics.
+
+**Settings > Player & Lyrics** also has three seek bar styles (`Default`, `Wavy`, and `Slim`) and switches for `Liquid Glass player controls`, `Artwork drop shadow`, `Show Up Next preview`, and `Show volume bar`.
+
 ### Settings: Liquid Glass, Player & 10-Band Equalizer
 
 Personalize every visual and audio detail from the Settings panel, complete with a live Liquid Glass preview bar, Now Playing layout switcher, and real-time 10-band frequency controls.
