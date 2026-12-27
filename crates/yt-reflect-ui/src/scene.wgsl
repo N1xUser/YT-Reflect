@@ -336,26 +336,6 @@ fn picture_fade(v: Vertex) -> f32 {
     return 1.0 - smoothstep(1.0 - abs(amount), 1.0, along);
 }
 
-fn sample_glyph_bounded(
-    page: i32,
-    p: vec2<f32>,
-    cmin: vec2<f32>,
-    cmax: vec2<f32>,
-    inv_size: vec2<f32>,
-) -> f32 {
-    let pad = inv_size * 0.5;
-    let inside_min = smoothstep(cmin - pad, cmin + pad, p);
-    let inside_max = 1.0 - smoothstep(cmax - pad, cmax + pad, p);
-    let in_bounds = inside_min.x * inside_min.y * inside_max.x * inside_max.y;
-    if (in_bounds <= 0.0) {
-        return 0.0;
-    }
-    let safe_min = cmin + pad;
-    let safe_max = max(safe_min, cmax - pad);
-    let safe_p = clamp(p, safe_min, safe_max);
-    return textureSampleLevel(glyphs, linear, safe_p, page, 0.0).r * in_bounds;
-}
-
 @vertex
 fn rectangle(
     @builtin(vertex_index) id: u32,
@@ -401,33 +381,8 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
     var rgb = v.color.rgb;
     var alpha = v.color.a * coverage;
     if (kind == 1u) {
-        if (v.style.w > 0.01) {
-            let inv_size = 1.0 / glyph_size;
-            let clip_min = (v.uv_clip.xy - origin) * uv_scale;
-            let clip_max = (v.uv_clip.zw - origin) * uv_scale;
-            let sigma = max(v.style.w, 0.5);
-            let radius = i32(ceil(sigma * 2.5));
-            let inv_two_sigma2 = 0.5 / (sigma * sigma);
-            var acc = 0.0;
-            var wsum = 0.0;
-            for (var iy = -radius; iy <= radius; iy += 2) {
-                let y = f32(iy);
-                let a = exp(-y * y * inv_two_sigma2);
-                let b = select(0.0, exp(-(y + 1.0) * (y + 1.0) * inv_two_sigma2), iy < radius);
-                for (var ix = -radius; ix <= radius; ix += 2) {
-                    let x = f32(ix);
-                    let c = exp(-x * x * inv_two_sigma2);
-                    let d = select(0.0, exp(-(x + 1.0) * (x + 1.0) * inv_two_sigma2), ix < radius);
-                    let off = vec2<f32>(x + d / (c + d), y + b / (a + b)) * inv_size;
-                    let w = (a + b) * (c + d);
-                    acc += sample_glyph_bounded(page, glyph_uv + off, clip_min, clip_max, inv_size) * w;
-                    wsum += w;
-                }
-            }
-            alpha = v.color.a * clamp(acc / max(wsum, 1e-5), 0.0, 1.0);
-        } else {
-            alpha = v.color.a * textureSampleLevel(glyphs, linear, glyph_uv, page, 0.0).r;
-        }
+        let ink = textureSampleLevel(glyphs, linear, glyph_uv, page, 0.0).r;
+        alpha = v.color.a * select(ink, ink * ink, v.style.w > 0.0);
     } else if (kind == 2u) {
         let photo = textureSampleLevel(artwork, linear, v.uv, 0.0);
         rgb = photo.rgb;

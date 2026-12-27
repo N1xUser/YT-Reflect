@@ -12,7 +12,7 @@ use wgpu::{
 };
 use winit::window::Window;
 
-use crate::text::{ATLAS, TextAtlas, TextStyle};
+use crate::text::{TextAtlas, TextStyle, blur_pad};
 use crate::{
     ArtworkPixels, Color, Element, Glass, GlassConfig, GlassStyle, Icon, Rect, Scene, TextureId,
 };
@@ -1690,7 +1690,10 @@ impl Renderer {
                     blur,
                 } => {
                     let quads = &mut self.quads;
-                    let blur_px = (*blur * scale).clamp(0.0, 4.5);
+                    let blur_px = Some((*blur * scale).min(4.5))
+                        .filter(|&px| px > 0.01)
+                        .unwrap_or(0.0);
+                    let pad = blur_pad(blur_px);
                     self.atlas.layout(
                         TextStyle {
                             x: x * scale,
@@ -1700,6 +1703,7 @@ impl Renderer {
                             weight: *weight,
                             align: *align,
                             no_ellipsis: highlight.is_some(),
+                            blur: blur_px,
                             value,
                         },
                         &mut self.glyphs,
@@ -1717,33 +1721,17 @@ impl Renderer {
                             } else {
                                 *ink
                             };
-                            let (draw_bounds, draw_uv, uv_clip) = if blur_px > 0.01 {
-                                let pad = (blur_px * 2.5).ceil();
-                                let pad_u = pad / ATLAS as f32;
-                                (
-                                    [
-                                        bounds[0] - pad,
-                                        bounds[1] - pad,
-                                        bounds[2] + pad * 2.0,
-                                        bounds[3] + pad * 2.0,
-                                    ],
-                                    [
-                                        uv[0] - pad_u,
-                                        uv[1] - pad_u,
-                                        uv[2] + pad_u * 2.0,
-                                        uv[3] + pad_u * 2.0,
-                                    ],
-                                    [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
-                                )
-                            } else {
-                                (bounds, uv, [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]])
-                            };
                             quads.push(Quad {
-                                bounds: draw_bounds,
-                                uv: draw_uv,
+                                bounds: [
+                                    bounds[0] - pad,
+                                    bounds[1] - pad,
+                                    bounds[2] + pad * 2.0,
+                                    bounds[3] + pad * 2.0,
+                                ],
+                                uv,
                                 color,
-                                style: [0.0, 1.0, 0.0, blur_px],
-                                uv_clip,
+                                style: [0.0, 1.0, 0.0, pad],
+                                uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
                             });
                             if let Some((active, _)) = highlight
                                 && progress > 0.0

@@ -42,11 +42,77 @@ pub struct TextAtlas {
     fallback_paths: Vec<PathBuf>,
     fallbacks: Vec<Option<Font>>,
     fallback_by_char: HashMap<char, Option<usize>>,
-    glyphs: HashMap<(char, u16, u8), Glyph>,
+    glyphs: HashMap<(char, u16, u8, u32), Glyph>,
     page: u32,
     x: u32,
     y: u32,
     row: u32,
+}
+
+fn blur_taps(len: usize, sigma: f32, pad: usize) -> Vec<Vec<(usize, f32)>> {
+    let radius = (sigma * 2.5).ceil() as i32;
+    let k = -0.5 / (sigma * sigma);
+    let smooth = |x: f32| {
+        let t = (x + 0.5).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let end = len as f32;
+    let mut taps = vec![Vec::new(); len + pad * 2];
+    for (i, taps) in taps.iter_mut().enumerate() {
+        let mut total = 0.0;
+        for x in (-radius..=radius).step_by(2) {
+            let x = x as f32;
+            let a = (x * x * k).exp();
+            let b = if (x as i32) < radius {
+                ((x + 1.0) * (x + 1.0) * k).exp()
+            } else {
+                0.0
+            };
+            total += a + b;
+            let at = i as f32 + 0.5 - pad as f32 + x + b / (a + b);
+            let weight = (a + b) * smooth(at) * (1.0 - smooth(at - end));
+            if weight > 0.0 {
+                let texel = at.clamp(0.5, end - 0.5) - 0.5;
+                let first = texel as usize;
+                taps.push((first, weight * (1.0 - texel.fract())));
+                taps.push(((first + 1).min(len - 1), weight * texel.fract()));
+            }
+        }
+        for tap in taps {
+            tap.1 /= total;
+        }
+    }
+    taps
+}
+
+fn blur_glyph(bitmap: &[u8], width: usize, height: usize, blur: f32) -> (Vec<u8>, u32, u32) {
+    let pad = blur_pad(blur) as usize;
+    let columns = blur_taps(width, blur.max(0.5), pad);
+    let rows = blur_taps(height, blur.max(0.5), pad);
+    let mut lines = Vec::with_capacity(columns.len() * height);
+    for line in bitmap.chunks_exact(width) {
+        lines.extend(columns.iter().map(|taps| {
+            taps.iter()
+                .map(|&(i, weight)| f32::from(line[i]) * weight)
+                .sum::<f32>()
+        }));
+    }
+    let stride = columns.len();
+    let mut out = Vec::with_capacity(stride * rows.len());
+    for taps in &rows {
+        out.extend((0..stride).map(|x| {
+            let ink: f32 = taps
+                .iter()
+                .map(|&(i, weight)| lines[i * stride + x] * weight)
+                .sum();
+            (ink * 255.0).sqrt().round() as u8
+        }));
+    }
+    (out, stride as u32, rows.len() as u32)
+}
+
+pub fn blur_pad(blur: f32) -> f32 {
+    (blur * 2.5).ceil()
 }
 
 impl TextAtlas {
@@ -127,20 +193,24 @@ impl TextAtlas {
         &mut self,
         character: char,
         size: u16,
-        weight: TextWeight,
+        style: &TextStyle<'_>,
         texture: &mut wgpu::Texture,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<()> {
+        let TextStyle { weight, blur, .. } = *style;
         let fb = self.ensure_fallback_for(character, weight);
-        let (metrics, bitmap) = match fb {
+        let (metrics, mut bitmap) = match fb {
             Some(idx) => self.fallbacks[idx]
                 .as_ref()
                 .unwrap()
                 .rasterize(character, f32::from(size)),
             None => self.font(weight).rasterize(character, f32::from(size)),
         };
-        let (w, h) = (metrics.width as u32, metrics.height as u32);
+        let (mut w, mut h) = (metrics.width as u32, metrics.height as u32);
+        if blur > 0.0 && w > 0 && h > 0 {
+            (bitmap, w, h) = blur_glyph(&bitmap, metrics.width, metrics.height, blur);
+        }
         if w + 6 >= PAGE || h + 6 >= PAGE {
             return None;
         }
@@ -214,7 +284,7 @@ impl TextAtlas {
             self.row = self.row.max(h);
         }
         self.glyphs.insert(
-            (character, size, Self::weight_key(weight)),
+            (character, size, Self::weight_key(weight), blur.to_bits()),
             Glyph { metrics, uv },
         );
         Some(())
@@ -265,6 +335,7 @@ impl TextAtlas {
         }
         let size = style.size.round().clamp(8.0, 112.0) as u16;
         let wk = Self::weight_key(style.weight);
+        let key = |ch| (ch, size, wk, style.blur.to_bits());
         let baseline = (style.y + f32::from(size) * 0.86).round();
         let total = self.measure_raw(style.value, size, style.weight);
         let truncated = total > style.width && !style.no_ellipsis;
@@ -285,14 +356,14 @@ impl TextAtlas {
         let mut cut = false;
         for (byte, raw_ch) in style.value.char_indices() {
             let ch = self.resolve_char(raw_ch, style.weight);
-            if !self.glyphs.contains_key(&(ch, size, wk))
+            if !self.glyphs.contains_key(&key(ch))
                 && self
-                    .add_glyph(ch, size, style.weight, texture, device, queue)
+                    .add_glyph(ch, size, &style, texture, device, queue)
                     .is_none()
             {
                 break;
             }
-            let glyph = &self.glyphs[&(ch, size, wk)];
+            let glyph = &self.glyphs[&key(ch)];
             let kern = previous
                 .and_then(|p| self.font(style.weight).horizontal_kern(p, ch, size as f32))
                 .unwrap_or(0.0);
@@ -320,14 +391,14 @@ impl TextAtlas {
         }
         if cut {
             for ch in "...".chars() {
-                if !self.glyphs.contains_key(&(ch, size, wk))
+                if !self.glyphs.contains_key(&key(ch))
                     && self
-                        .add_glyph(ch, size, style.weight, texture, device, queue)
+                        .add_glyph(ch, size, &style, texture, device, queue)
                         .is_none()
                 {
                     break;
                 }
-                let glyph = &self.glyphs[&(ch, size, wk)];
+                let glyph = &self.glyphs[&key(ch)];
                 let m = glyph.metrics;
                 if x + m.advance_width > start_x + style.width + 1.0 {
                     break;
@@ -359,6 +430,7 @@ pub struct TextStyle<'a> {
     pub weight: TextWeight,
     pub align: TextAlign,
     pub no_ellipsis: bool,
+    pub blur: f32,
     pub value: &'a str,
 }
 
@@ -553,6 +625,27 @@ fn normalize_styled_char(ch: char) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blurred_masks_stay_symmetric_and_keep_solid_interiors() {
+        let blur = 1.44;
+        let pad = blur_pad(blur) as usize;
+        let (mask, w, h) = blur_glyph(&[255; 21 * 17], 21, 17, blur);
+        assert_eq!([w as usize, h as usize], [21 + pad * 2, 17 + pad * 2]);
+        let at = |x: usize, y: usize| i32::from(mask[y * w as usize + x]);
+        assert_eq!(at(w as usize / 2, h as usize / 2), 255);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let mirrored = at(w as usize - 1 - x, y);
+                assert!((at(x, y).pow(2) - mirrored.pow(2)).abs() <= 12 * 255);
+            }
+        }
+        assert!(at(0, h as usize / 2) < at(pad, h as usize / 2));
+        for (w, h) in [(1, 1), (1, 9), (2, 1)] {
+            let (mask, a, b) = blur_glyph(&vec![90; w * h], w, h, 0.45);
+            assert_eq!(mask.len(), (a * b) as usize);
+        }
+    }
 
     #[test]
     fn lazy_outlines_match_eager_rasterization() {
