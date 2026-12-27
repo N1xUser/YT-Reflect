@@ -17,11 +17,11 @@ struct Vertex {
 }
 
 @group(0) @binding(0) var<uniform> screen: vec4<f32>;
-@group(0) @binding(1) var glyphs: texture_2d<f32>;
+@group(0) @binding(1) var glyphs: texture_2d_array<f32>;
 @group(0) @binding(2) var artwork: texture_2d<f32>;
 @group(0) @binding(3) var linear: sampler;
 @group(0) @binding(4) var background: texture_2d<f32>;
-@group(0) @binding(5) var thumbs: texture_2d<f32>;
+@group(0) @binding(5) var thumbs: texture_2d_array<f32>;
 @group(0) @binding(6) var wallpaper: texture_2d<f32>;
 @group(0) @binding(7) var logo: texture_2d<f32>;
 
@@ -337,6 +337,7 @@ fn picture_fade(v: Vertex) -> f32 {
 }
 
 fn sample_glyph_bounded(
+    page: i32,
     p: vec2<f32>,
     cmin: vec2<f32>,
     cmax: vec2<f32>,
@@ -352,7 +353,7 @@ fn sample_glyph_bounded(
     let safe_min = cmin + pad;
     let safe_max = max(safe_min, cmax - pad);
     let safe_p = clamp(p, safe_min, safe_max);
-    return textureSampleLevel(glyphs, linear, safe_p, 0.0).r * in_bounds;
+    return textureSampleLevel(glyphs, linear, safe_p, page, 0.0).r * in_bounds;
 }
 
 @vertex
@@ -394,14 +395,16 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
     let coverage = 1.0 - smoothstep(-0.75, 0.75, edge);
     let glyph_size = vec2<f32>(textureDimensions(glyphs));
     let uv_scale = vec2<f32>(4096.0) / glyph_size;
-    let glyph_uv = v.uv * uv_scale;
+    let page = i32(floor(v.uv_clip.y * 2.0));
+    let origin = vec2<f32>(0.0, f32(page) * 0.5);
+    let glyph_uv = (v.uv - origin) * uv_scale;
     var rgb = v.color.rgb;
     var alpha = v.color.a * coverage;
     if (kind == 1u) {
         if (v.style.w > 0.01) {
             let inv_size = 1.0 / glyph_size;
-            let clip_min = v.uv_clip.xy * uv_scale;
-            let clip_max = v.uv_clip.zw * uv_scale;
+            let clip_min = (v.uv_clip.xy - origin) * uv_scale;
+            let clip_max = (v.uv_clip.zw - origin) * uv_scale;
             let sigma = max(v.style.w, 0.5);
             let radius = i32(ceil(sigma * 2.5));
             let inv_two_sigma2 = 0.5 / (sigma * sigma);
@@ -417,25 +420,29 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
                     let d = select(0.0, exp(-(x + 1.0) * (x + 1.0) * inv_two_sigma2), ix < radius);
                     let off = vec2<f32>(x + d / (c + d), y + b / (a + b)) * inv_size;
                     let w = (a + b) * (c + d);
-                    acc += sample_glyph_bounded(glyph_uv + off, clip_min, clip_max, inv_size) * w;
+                    acc += sample_glyph_bounded(page, glyph_uv + off, clip_min, clip_max, inv_size) * w;
                     wsum += w;
                 }
             }
             alpha = v.color.a * clamp(acc / max(wsum, 1e-5), 0.0, 1.0);
         } else {
-            alpha = v.color.a * textureSampleLevel(glyphs, linear, glyph_uv, 0.0).r;
+            alpha = v.color.a * textureSampleLevel(glyphs, linear, glyph_uv, page, 0.0).r;
         }
     } else if (kind == 2u) {
         let photo = textureSampleLevel(artwork, linear, v.uv, 0.0);
         rgb = photo.rgb;
         alpha = photo.a * coverage * v.color.a * picture_fade(v);
     } else if (kind == 3u) {
+        let logical = vec2<f32>(4096.0, screen.z);
+        let grid = logical / vec2<f32>(textureDimensions(thumbs));
+        let tile = floor(v.uv_clip.xy * grid);
+        let layer = i32(tile.y * grid.x + tile.x);
         var t: vec4<f32>;
         if (v.style.z > 0.0) {
             // Gaussian blur in atlas UV space, clamped to this thumbnail's cell.
             let sigma = v.style.z;
-            let lo = v.uv_clip.xy + vec2<f32>(0.5) / vec2<f32>(textureDimensions(thumbs));
-            let hi = v.uv_clip.zw - vec2<f32>(0.5) / vec2<f32>(textureDimensions(thumbs));
+            let lo = v.uv_clip.xy + vec2<f32>(0.5) / logical;
+            let hi = v.uv_clip.zw - vec2<f32>(0.5) / logical;
             var acc = vec4<f32>(0.0);
             var wsum = 0.0;
             for (var iy = -4; iy <= 4; iy += 1) {
@@ -443,19 +450,19 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
                     let o = vec2<f32>(f32(ix), f32(iy)) * 0.5;
                     let w = exp(-dot(o, o) * 0.5);
                     let p = clamp(v.uv + o * sigma, lo, hi);
-                    acc += textureSampleLevel(thumbs, linear, p, 0.0) * w;
+                    acc += textureSampleLevel(thumbs, linear, p * grid - tile, layer, 0.0) * w;
                     wsum += w;
                 }
             }
             t = acc / wsum;
         } else {
-            t = textureSampleLevel(thumbs, linear, v.uv, 0.0);
+            t = textureSampleLevel(thumbs, linear, v.uv * grid - tile, layer, 0.0);
         }
         rgb = t.rgb;
         alpha = t.a * coverage * v.color.a * picture_fade(v);
     } else if (kind == 4u) {
         let cutoff = v.style.z * v.size.x;
-        alpha = v.color.a * textureSampleLevel(glyphs, linear, glyph_uv, 0.0).r * (1.0 - smoothstep(cutoff - 0.8, cutoff + 0.8, v.local.x));
+        alpha = v.color.a * textureSampleLevel(glyphs, linear, glyph_uv, page, 0.0).r * (1.0 - smoothstep(cutoff - 0.8, cutoff + 0.8, v.local.x));
     } else if (kind == 5u) {
         let thick = max(v.style.z, 1.0);
         let ring = (1.0 - smoothstep(-0.75, 0.75, edge)) * smoothstep(-thick - 0.75, -thick + 0.75, edge);

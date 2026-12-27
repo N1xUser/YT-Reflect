@@ -96,16 +96,18 @@ fn memory(r: &Renderer, name: &str) -> u64 {
         .map(|t| {
             let bytes = t.width() as u64
                 * t.height() as u64
+                * t.depth_or_array_layers() as u64
                 * if t.format() == TextureFormat::R8Unorm {
                     1
                 } else {
                     4
                 };
             eprintln!(
-                "texture,{name},{},{},{},{bytes}",
+                "texture,{name},{},{},{},{},{bytes}",
                 NAMES.with_borrow(|m| m[&key(t)].clone()),
                 t.width(),
-                t.height()
+                t.height(),
+                t.depth_or_array_layers()
             );
             bytes
         })

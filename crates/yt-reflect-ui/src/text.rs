@@ -7,6 +7,8 @@ use fontdue::{FontSettings, LazyFont, Metrics};
 use crate::{TextAlign, TextWeight};
 
 pub const ATLAS: u32 = 4096;
+pub const PAGE: u32 = 2048;
+const MAX_PAGES: u32 = (ATLAS / PAGE) * (ATLAS / PAGE);
 
 #[cfg(target_os = "windows")]
 pub struct FontData {
@@ -41,6 +43,7 @@ pub struct TextAtlas {
     fallbacks: Vec<Option<Font>>,
     fallback_by_char: HashMap<char, Option<usize>>,
     glyphs: HashMap<(char, u16, u8), Glyph>,
+    page: u32,
     x: u32,
     y: u32,
     row: u32,
@@ -61,6 +64,7 @@ impl TextAtlas {
             fallback_by_char: HashMap::new(),
             glyphs: HashMap::new(),
             generation: 0,
+            page: 0,
             x: 1,
             y: 1,
             row: 0,
@@ -137,28 +141,39 @@ impl TextAtlas {
             None => self.font(weight).rasterize(character, f32::from(size)),
         };
         let (w, h) = (metrics.width as u32, metrics.height as u32);
-        if w + 2 >= ATLAS || h + 2 >= ATLAS {
+        if w + 6 >= PAGE || h + 6 >= PAGE {
             return None;
         }
-        if self.x + w + 4 >= ATLAS {
+        if self.x + w + 4 >= PAGE {
             self.x = 2;
             self.y += self.row + 4;
             self.row = 0;
         }
-        if self.y + h + 4 >= ATLAS {
-            self.generation = self.generation.wrapping_add(1);
-            self.glyphs.clear();
+        if self.y + h + 4 >= PAGE {
+            self.page += 1;
+            if self.page == MAX_PAGES {
+                self.generation = self.generation.wrapping_add(1);
+                self.glyphs.clear();
+                self.page = 0;
+            }
             self.x = 2;
             self.y = 2;
             self.row = 0;
         }
         let needed = self.y + h + 4;
-        if needed > texture.height() {
-            let next = crate::gpu::texture(
+        if needed > texture.height() || self.page >= texture.depth_or_array_layers() {
+            let next = crate::gpu::atlas_texture(
                 device,
                 "Glyph atlas",
-                ATLAS,
-                needed.next_power_of_two(),
+                wgpu::Extent3d {
+                    width: PAGE,
+                    height: if self.page == 0 {
+                        needed.next_power_of_two()
+                    } else {
+                        PAGE
+                    },
+                    depth_or_array_layers: self.page + 1,
+                },
                 wgpu::TextureFormat::R8Unorm,
                 wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             );
@@ -167,7 +182,7 @@ impl TextAtlas {
         }
         let uv = [
             self.x as f32 / ATLAS as f32,
-            self.y as f32 / ATLAS as f32,
+            (self.page * PAGE + self.y) as f32 / ATLAS as f32,
             w as f32 / ATLAS as f32,
             h as f32 / ATLAS as f32,
         ];
@@ -179,7 +194,7 @@ impl TextAtlas {
                     origin: wgpu::Origin3d {
                         x: self.x,
                         y: self.y,
-                        z: 0,
+                        z: self.page,
                     },
                     aspect: wgpu::TextureAspect::All,
                 },

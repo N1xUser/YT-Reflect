@@ -23,7 +23,7 @@ Este archivo es la bitácora de trabajo. Leer primero el apartado de relevo y el
 - [x] 1.1 Comprobar las causas de redraw. Conservar Wait y los plazos útiles. Corregir solo despertares con evidencia.
 - [x] 1.2 Medir caché de base, blur y vidrio escalado. Probar invalidaciones.
 - [x] 1.3 Evaluar regiones sucias en composición final con progreso animado. Conservar solo si compensa la memoria y el tiempo de copia.
-- [ ] 2.1 Medir cuánto queda de blur y composición al cambiar realmente el fondo. Evaluar recortes con margen conservador.
+- [x] 2.1 Medir cuánto queda de blur y composición al cambiar realmente el fondo. Evaluar recortes con margen conservador.
 - [x] 2.2 Evaluar interior plano y AA. Mantener todas las muestras donde cambien el resultado.
 - [x] 2.3 Evaluar el muestreo en scene.wgsl, las letras desenfocadas, el trabajo redundante y los pases que puedan eliminarse.
 - [ ] 3.1 Medir memoria útil, eliminar destinos innecesarios y comparar máximos por escena.
@@ -148,3 +148,6 @@ Intel UHD DX12, 1280 × 820, DPI 1, BGRA8 sRGB, 52,083332 ns por tick. Base de 2
 - Fase 2. Se descartó sustituir las muestras por cobertura SDF sola. Home-0 de la corrida analytic se desvía hasta 115/255 en verde. Se conserva AA completo. El ensayo lens evitó calcular normales fuera de bisel y borde manteniendo la magnificación y los tres canales. Con fondo cambiante bajó de 1865,88 a 1805,26 µs, con 110 PNG idénticos. Validación del commit en lens-final.
 - bd60abe, corrida lens-final. Fondo cambiante 1797,50 µs. 110 PNG idénticos y tests aprobados. Clippy sigue fallando en los dos sitios iniciales.
 - 2.3 Las letras ya se reutilizan en la composición fuera del daño, con 11,15 µs para actualizar la región de progreso en Lyrics. Se conserva el kernel original al desplazar las líneas. En el ensayo sample se condicionaron las lecturas de texturas al tipo de quad. El pase base del fondo cambiante bajó de 627,71 a 573,18 µs sin diferencias en 110 PNG. Validar la combinación con la mejora de normales en sample-final.
+- 9635f4d, corrida sample-final. 110 imágenes idénticas y tests correctos. Fondo cambiante 1768,38 µs. Se conservan los dos hallazgos iniciales de Clippy.
+- 2.1 Se descartó el prototipo de franjas. La envolvente de vidrio ocupa toda la ventana en las cuatro escenas, y Song y Lyrics tienen blur a pantalla completa. Recortar la última ampliación en ocho franjas dio 1763,96 µs con fondo cambiante, solo 0,25 % menos y dentro del ruido. Se mantienen recortes por panel y caché de la pirámide. Evidencia en rects y bands. El recuento de draws de bands no incluye los draws experimentales inyectados a posteriori.
+- 3.2 Miniaturas paginadas en capas de cuatro celdas de 256, glifos R8 en páginas de hasta 2048 × 2048. Las UV virtuales mantienen el sigma original. Primer ensayo pages descartado por seleccionar el primer bloque en imágenes sin blur. Se corrigió el origen de clip para Image y se agregó una prueba de los 256 índices. Ver pages2.

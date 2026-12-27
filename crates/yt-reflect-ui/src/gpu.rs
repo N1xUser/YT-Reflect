@@ -26,6 +26,7 @@ const BLUR_STAGES: usize = 5;
 const THUMB_ATLAS: u32 = 4096;
 const THUMB_GRID: u32 = 16;
 const THUMB_CELL: u32 = THUMB_ATLAS / THUMB_GRID;
+const PAGE_CELLS: u32 = 4;
 const THUMB_INNER: u32 = THUMB_CELL - 2;
 const THUMB_SLOTS: usize = (THUMB_GRID * THUMB_GRID) as usize;
 
@@ -83,6 +84,10 @@ struct ThumbnailAtlas {
     tick: u64,
 }
 
+fn thumbnail_origin(index: u32) -> (u32, u32) {
+    (index / PAGE_CELLS, index % PAGE_CELLS * THUMB_CELL + 1)
+}
+
 impl ThumbnailAtlas {
     fn new(device: &Device) -> Self {
         let texture = texture(
@@ -129,19 +134,25 @@ impl ThumbnailAtlas {
             }
             victim
         };
-        let rows = u32::try_from(slot_index).expect("thumbnail slot") / THUMB_GRID + 1;
-        let height = rows.next_power_of_two() * THUMB_CELL;
-        let grew = self.texture.height() < height;
+        let (page, ox) = thumbnail_origin(slot_index as u32);
+        let grew = self.texture.width() == 1 || page >= self.texture.depth_or_array_layers();
         if grew {
-            let next = texture(
+            let next = atlas_texture(
                 device,
                 "Thumbnail atlas",
-                THUMB_ATLAS,
-                height,
+                Extent3d {
+                    width: THUMB_CELL * PAGE_CELLS,
+                    height: THUMB_CELL,
+                    depth_or_array_layers: if page < 16 {
+                        page + 1
+                    } else {
+                        (page + 1).next_multiple_of(4)
+                    },
+                },
                 TextureFormat::Rgba8UnormSrgb,
                 TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
             );
-            if self.texture.width() == THUMB_ATLAS {
+            if self.texture.width() > 1 {
                 copy_atlas(device, queue, &self.texture, &next);
             }
             self.texture = next;
@@ -161,15 +172,15 @@ impl ThumbnailAtlas {
         };
         let img = resized.as_ref().unwrap_or(&pixels.rgba);
         let (w, h) = img.dimensions();
-        let col = (slot_index as u32) % THUMB_GRID;
-        let row = (slot_index as u32) / THUMB_GRID;
-        let ox = col * THUMB_CELL + 1;
-        let oy = row * THUMB_CELL + 1;
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d { x: ox, y: oy, z: 0 },
+                origin: wgpu::Origin3d {
+                    x: ox,
+                    y: 1,
+                    z: page,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
             img.as_raw(),
@@ -204,6 +215,11 @@ impl ThumbnailAtlas {
         self.lookup.contains_key(&id)
     }
 
+    fn logical_height(&self) -> f32 {
+        let rows = (self.texture.depth_or_array_layers() * PAGE_CELLS).div_ceil(THUMB_GRID);
+        (rows.next_power_of_two() * THUMB_CELL) as f32
+    }
+
     fn uv_cover(&mut self, id: TextureId, bounds: Rect) -> Option<[f32; 4]> {
         let &index = self.lookup.get(&id)?;
         let slot = self.slots[index].as_mut()?;
@@ -213,7 +229,7 @@ impl ThumbnailAtlas {
         let col = (index as u32) % THUMB_GRID;
         let row = (index as u32) / THUMB_GRID;
         let ox = (col * THUMB_CELL + 1) as f32 / THUMB_ATLAS as f32;
-        let atlas_height = self.texture.height() as f32;
+        let atlas_height = self.logical_height();
         let oy = (row * THUMB_CELL + 1) as f32 / atlas_height;
         let sw = iw as f32 / THUMB_ATLAS as f32;
         let sh = ih as f32 / atlas_height;
@@ -522,11 +538,11 @@ impl Renderer {
             label: Some("Scene resources"),
             entries: &[
                 uniform_layout(0, false, 16, ShaderStages::VERTEX_FRAGMENT),
-                tex_layout(1),
+                atlas_layout(1),
                 tex_layout(2),
                 sampler_layout(3),
                 tex_layout(4),
-                tex_layout(5),
+                atlas_layout(5),
                 tex_layout(6),
                 tex_layout(7),
             ],
@@ -658,8 +674,8 @@ impl Renderer {
         let glyphs = texture(
             &device,
             "Glyph atlas",
-            ATLAS,
-            256,
+            crate::text::PAGE,
+            64,
             TextureFormat::R8Unorm,
             TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
         );
@@ -1024,7 +1040,7 @@ impl Renderer {
         let screen = [
             width as f32,
             height as f32,
-            f32::from(u8::from(self.has_artwork)),
+            self.thumbs.logical_height(),
             scale,
         ];
         let mut render = self
@@ -1125,7 +1141,7 @@ impl Renderer {
         }
 
         self.quads.clear();
-        let glyph_height = self.glyphs.height();
+        let glyph_size = self.glyphs.size();
         let generation = self.atlas.generation;
         self.collect_elements(&scene.base_elements, scale);
         let base_end = self.quads.len() as u32;
@@ -1153,7 +1169,7 @@ impl Renderer {
         if generation != self.atlas.generation {
             self.targets.cache.background = None;
         }
-        if glyph_height != self.glyphs.height() {
+        if glyph_size != self.glyphs.size() {
             self.rebind_scene();
         }
 
@@ -1557,7 +1573,7 @@ impl Renderer {
                                 color: [1.0, 1.0, 1.0, *opacity],
                                 uv,
                                 style: [radius * scale, 3.0, 0.0, 0.0],
-                                uv_clip: FULL_UV_CLIP,
+                                uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
                             });
                         } else {
                             if self.missing_thumbs.len() < 48
@@ -1796,9 +1812,13 @@ struct TargetAssets<'a> {
 
 impl TargetAssets<'_> {
     fn scene_group(&self, background: &TextureView) -> BindGroup {
-        let glyphs = self.glyphs.create_view(&Default::default());
+        let page_view = wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        };
+        let glyphs = self.glyphs.create_view(&page_view);
         let artwork = self.artwork.create_view(&Default::default());
-        let thumbs = self.thumbs.create_view(&Default::default());
+        let thumbs = self.thumbs.create_view(&page_view);
         let wallpaper = self.wallpaper.create_view(&Default::default());
         let logo = self.logo.create_view(&Default::default());
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1944,9 +1964,19 @@ pub(crate) fn texture(
     format: TextureFormat,
     usage: TextureUsages,
 ) -> Texture {
+    atlas_texture(device, label, extent(width, height), format, usage)
+}
+
+pub(crate) fn atlas_texture(
+    device: &Device,
+    label: &str,
+    size: Extent3d,
+    format: TextureFormat,
+    usage: TextureUsages,
+) -> Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
-        size: extent(width, height),
+        size,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -2037,14 +2067,25 @@ fn entry(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEn
     wgpu::BindGroupEntry { binding, resource }
 }
 
+fn atlas_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    texture_layout(binding, wgpu::TextureViewDimension::D2Array)
+}
+
 fn tex_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    texture_layout(binding, wgpu::TextureViewDimension::D2)
+}
+
+fn texture_layout(
+    binding: u32,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: ShaderStages::FRAGMENT,
         count: None,
         ty: BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
+            view_dimension,
             multisampled: false,
         },
     }
@@ -2156,6 +2197,22 @@ mod tests {
             intersection([0, 0, 20, 20], [10, 10, 20, 20]),
             Some([10, 10, 10, 10])
         );
+    }
+
+    #[test]
+    fn virtual_thumbnail_coordinates_select_the_uploaded_page() {
+        use super::*;
+        let columns = THUMB_GRID / PAGE_CELLS;
+        for i in 0..THUMB_SLOTS as u32 {
+            let (page, x) = thumbnail_origin(i);
+            let u = (i % THUMB_GRID * THUMB_CELL + 1) as f32 / THUMB_ATLAS as f32;
+            let v = (i / THUMB_GRID * THUMB_CELL + 1) as f32 / THUMB_ATLAS as f32;
+            let col = u * columns as f32;
+            let row = v * THUMB_GRID as f32;
+            assert_eq!(page, row.floor() as u32 * columns + col.floor() as u32);
+            assert_eq!(x, (col.fract() * (THUMB_CELL * PAGE_CELLS) as f32) as u32);
+            assert!(x + THUMB_INNER < PAGE_CELLS * THUMB_CELL);
+        }
     }
 
     #[test]
