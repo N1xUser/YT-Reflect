@@ -56,7 +56,7 @@ if "idle" in sys.argv:
 
 
 inject('label: Some("YT-Reflect graphics"),', '''label: Some("YT-Reflect graphics"),
-    required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,''')
+    required_features: adapter.features() & if adapter.get_info().device_type == wgpu::DeviceType::Cpu {wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS} else {wgpu::Features::TIMESTAMP_QUERY},''')
 inject('config.desired_maximum_frame_latency = 1;', '''config.desired_maximum_frame_latency = 1;
 eprintln!("{:?} {:?} {:?}", adapter.get_info(),config.format,device.features());''')
 a = code.index("        if !self.configured {")
@@ -70,6 +70,12 @@ inject("self.window.pre_present_notify();\n        surface.present();", "")
 inject('label: Some("YT-Reflect surface"),', '''label: Some("YT-Reflect surface"),
 timestamp_writes: timestamp(target),''')
 inject("pass.draw(", "DRAWS.set(DRAWS.get()+1); pass.draw(")
+inject("render.copy_texture_to_texture(", """let pair = timestamp(&surface_view);
+                if let Some(p) = &pair {render.write_timestamp(p.query_set,p.beginning_of_pass_write_index.unwrap());}
+                render.copy_texture_to_texture(""")
+inject("extent(width, height),\n                );", """extent(width, height),
+                );
+                if let Some(p) = pair {render.write_timestamp(p.query_set,p.end_of_pass_write_index.unwrap());}""")
 inject("self.staging.finish();", """if let Some(q) = QUERY.get() {
 let n = PASSES.with_borrow(|p|p.len() as u32)*2;
 let tmp = RESOLVE.get().unwrap();

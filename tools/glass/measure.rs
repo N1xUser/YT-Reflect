@@ -146,7 +146,12 @@ pub fn measure() {
     target.size = winit::dpi::PhysicalSize::new(1280, 820);
     let mut r = Renderer::new(w, target).unwrap();
     let device = &r.device;
-    if device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+    if device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
+        && (!r.config.usage.contains(TextureUsages::COPY_DST)
+            || device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS))
+    {
         QUERY
             .set(device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: None,
@@ -172,7 +177,7 @@ pub fn measure() {
             1280,
             820,
             r.config.format,
-            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
         ))
         .unwrap();
     eprintln!(

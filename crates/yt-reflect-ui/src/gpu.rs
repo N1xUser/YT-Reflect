@@ -388,7 +388,7 @@ impl Composition {
             config.width,
             config.height,
             config.format,
-            TextureUsages::RENDER_ATTACHMENT,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         )
         .create_view(&Default::default());
         Self {
@@ -585,7 +585,13 @@ impl Renderer {
             config.format = format;
         }
         config.desired_maximum_frame_latency = 1;
-        let present_modes = surface.get_capabilities(&adapter).present_modes;
+        let caps = surface.get_capabilities(&adapter);
+        if adapter.get_info().device_type == wgpu::DeviceType::Cpu
+            && caps.usages.contains(TextureUsages::COPY_DST)
+        {
+            config.usage |= TextureUsages::COPY_DST;
+        }
+        let present_modes = caps.present_modes;
 
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1413,13 +1419,21 @@ impl Renderer {
             }
         }
         if let Some(frame) = history {
-            full_pass(
-                &mut render,
-                &surface_view,
-                &self.surface_pipeline,
-                &frame.group,
-                &[],
-            );
+            if self.config.usage.contains(TextureUsages::COPY_DST) {
+                render.copy_texture_to_texture(
+                    frame.view.texture().as_image_copy(),
+                    surface_view.texture().as_image_copy(),
+                    extent(width, height),
+                );
+            } else {
+                full_pass(
+                    &mut render,
+                    &surface_view,
+                    &self.surface_pipeline,
+                    &frame.group,
+                    &[],
+                );
+            }
         }
         self.staging.finish();
         self.queue.submit([render.finish()]);
