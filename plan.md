@@ -22,9 +22,9 @@ Este archivo es la bitácora de trabajo. Leer primero el apartado de relevo y el
 - [x] 0.7 Verificar la repetibilidad del original. Publicar tabla inicial antes de optimizar.
 - [x] 1.1 Comprobar las causas de redraw. Conservar Wait y los plazos útiles. Corregir solo despertares con evidencia.
 - [x] 1.2 Medir caché de base, blur y vidrio escalado. Probar invalidaciones.
-- [ ] 1.3 Evaluar regiones sucias en composición final con progreso animado. Conservar solo si compensa la memoria y el tiempo de copia.
+- [x] 1.3 Evaluar regiones sucias en composición final con progreso animado. Conservar solo si compensa la memoria y el tiempo de copia.
 - [ ] 2.1 Medir cuánto queda de blur y composición al cambiar realmente el fondo. Evaluar recortes con margen conservador.
-- [ ] 2.2 Evaluar interior plano y AA. Mantener todas las muestras donde cambien el resultado.
+- [x] 2.2 Evaluar interior plano y AA. Mantener todas las muestras donde cambien el resultado.
 - [ ] 2.3 Evaluar el muestreo en scene.wgsl, las letras desenfocadas, el trabajo redundante y los pases que puedan eliminarse.
 - [ ] 3.1 Medir memoria útil, eliminar destinos innecesarios y comparar máximos por escena.
 - [ ] 3.2 Evaluar atlas físicos de hasta 2048 por página, crecimiento bajo demanda, reutilización e invalidación.
@@ -144,3 +144,5 @@ Intel UHD DX12, 1280 × 820, DPI 1, BGRA8 sRGB, 52,083332 ns por tick. Base de 2
 - 3ddaf66, corrida cache. Home 348,44 µs, Song 640,05, Lyrics 1625,83 y Settings 417,92. Error máximo 0, tests correctos, mismos dos errores anteriores de Clippy. Para regenerar la referencia de 21d6c68 usar herramientas del commit 6ea3975.
 - 1.3 en validación. Cuando la base se estabiliza se guarda la composición en el formato de salida y se presenta con un pase de pantalla completa. Se repinta todo si cambian ópticas, recortes o cantidad de quads. El inventario cuenta el máximo entre primer y último frame. Ver corrida damage.
 - Primer ensayo de damage rechazado. Error máximo 53 en 929 píxeles por clasificar el vidrio según el recorte sucio. Se corrigió usando siempre el área original del panel para elegir el pipeline. Validar damage2 antes de continuar.
+- c834bed, corrida damage2. 110 imágenes idénticas. Home 164,53 µs, Song 160,10, Lyrics 160,83 y Settings 165,21. Cinco draws en régimen estable. 30,285 MiB con composición persistente, 4,004 MiB más que la base. Tests correctos y dos fallos ya conocidos de Clippy.
+- Fase 2. Se descartó sustituir las muestras por cobertura SDF sola. Home-0 de la corrida analytic se desvía hasta 115/255 en verde. Se conserva AA completo. El ensayo lens evitó calcular normales fuera de bisel y borde manteniendo la magnificación y los tres canales. Con fondo cambiante bajó de 1865,88 a 1805,26 µs, con 110 PNG idénticos. Validación del commit en lens-final.
