@@ -16,6 +16,8 @@ def report(folder):
         times = defaultdict(list)
         for frame in frames[10:]:
             times['us'].append(float(frame['us']))
+            if 'cpu' in frame:
+                times['cpu'].append(float(frame['cpu']))
             times['draws'].append(int(frame['draws']))
             passes = defaultdict(float)
             for entry in frame['passes'].split('|'):
@@ -24,7 +26,7 @@ def report(folder):
                     passes[label] += float(us)
             for label, us in passes.items():
                 times[label].append(us)
-        print(scene, round(max(int(f['bytes']) for f in frames) / 1048576, 3), "MiB", "p95",round(np.percentile(times['us'],95),2), {k:float(round(np.median(v),2)) for k,v in times.items()})
+        print(scene, round(max(int(f['bytes']) for f in frames) / 1048576, 3), "MiB", "p95",round(np.percentile(times['us'],95),2),"mean",round(np.mean(times['us']),2), {k:float(round(np.median(v),2)) for k,v in times.items()})
 
 base, current = [Path(arg) for arg in sys.argv[1:]]
 report(current)

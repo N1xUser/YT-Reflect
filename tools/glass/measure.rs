@@ -358,16 +358,60 @@ pub fn measure() {
         s.background_config.blur = 0.4;
         cases.push((format!("Wallpaper-{scale}"), s));
     }
+    let songs = Route::LibrarySection(LikedSongs);
+    for (name, route, layout) in [
+        ("Home", Route::Tab(NavTab::Home), PlayerLayout::Squared),
+        ("Songs", songs, PlayerLayout::Squared),
+        ("Hover", Route::Tab(NavTab::Home), PlayerLayout::Squared),
+        ("Lyrics", Route::NowPlaying, PlayerLayout::Squared),
+        ("Vinyl", Route::NowPlaying, PlayerLayout::Vinyl),
+        ("Pulse", Route::NowPlaying, PlayerLayout::ReflectPulse),
+        ("Glass", Route::NowPlaying, PlayerLayout::ReflectGlass),
+        ("Video", Route::Tab(NavTab::Home), PlayerLayout::Squared),
+    ] {
+        let mut s = base.clone();
+        s.route = route;
+        s.player_config.set_layout(layout);
+        if route == songs {
+            s.library_filter = LikedSongs;
+        }
+        if name == "Lyrics" {
+            s.playback.mode = NowPlayingMode::Lyrics;
+        }
+        if name == "Video" {
+            s.has_custom_background = true;
+            s.background_config.mode = crate::AppBackgroundMode::CustomImage;
+        }
+        cases.push((format!("Motion-{name}"), s));
+    }
     let mut scene = Scene::default();
     let mut hits = vec![];
     let scale = r.scale_factor();
     let walls = [art(2, 512), art(7, 512)];
-    println!("scene,frame,draws,bytes,us,passes");
+    let video = [art(2, 1024), art(7, 1024)];
+    let beats: Vec<Vec<f32>> = (0..45)
+        .map(|i| {
+            (0..48)
+                .map(|n| 0.5 + 0.5 * (i as f32 * 0.21 + n as f32 * 0.4).sin())
+                .collect()
+        })
+        .collect();
+    let only = std::env::var("GLASS_ONLY").unwrap_or_default();
+    println!("scene,frame,draws,bytes,us,cpu,passes");
     for (name, mut s) in cases {
-        let timed = matches!(
-            name.as_str(),
-            "Home" | "Settings-LiquidGlass" | "Song-Squared" | "Lyrics-Squared" | "Wallpaper-75"
-        );
+        if !name.starts_with(&only) {
+            continue;
+        }
+        let motion = name.starts_with("Motion");
+        let timed = motion
+            || matches!(
+                name.as_str(),
+                "Home"
+                    | "Settings-LiquidGlass"
+                    | "Song-Squared"
+                    | "Lyrics-Squared"
+                    | "Wallpaper-75"
+            );
         let quick = std::env::var_os("GLASS_QUICK").is_some();
         if quick && !timed {
             continue;
@@ -380,15 +424,38 @@ pub fn measure() {
             2
         };
         for i in 0..count {
-            if s.has_custom_background {
+            if name == "Motion-Video" {
+                if i % 2 == 0 {
+                    r.set_background_image(Some(&video[i / 2 % 2]));
+                }
+            } else if s.has_custom_background {
                 r.set_background_image(Some(&walls[i % 2]));
+            } else if motion && i == 0 {
+                r.set_background_image(None);
             }
             s.playback.position_ns = 13_000_000_000 + i as u64 * 16_666_667;
             s.anim.wave_phase = i as f32 * 0.075;
             s.anim.vinyl_angle = i as f32 * 0.7 / 60.;
+            match name.as_str() {
+                "Motion-Home" | "Motion-Songs" => s.scroll_y = i as f32 * 7.0,
+                "Motion-Hover" => {
+                    s.anim.hover_x.value = 240.0 + i as f32 * 9.0;
+                    s.anim.hover_y.value = 240.0 + i as f32 * 3.0;
+                    s.anim.hover_w.value = 170.0;
+                    s.anim.hover_h.value = 210.0;
+                    s.anim.hover_alpha.value = (i as f32 * 0.1).min(1.0);
+                }
+                "Motion-Lyrics" => {
+                    s.playback.position_ns = 13_000_000_000 + i as u64 * 100_000_000;
+                    s.anim.lyrics_scroll.value = i as f32 * 4.0;
+                }
+                "Motion-Pulse" | "Motion-Glass" => s.levels = &beats[i],
+                _ => {}
+            }
             crate::ui::compose_ui(&mut scene, &mut hits, 1280. / scale, 820. / scale, &s);
             let start = std::time::Instant::now();
             assert!(matches!(r.draw(&scene), DrawResult::Presented));
+            let cpu = start.elapsed().as_secs_f64() * 1e6;
             let (us, passes) = if let Some(read) = READ.get() {
                 let data = readback(&r.device, read);
                 let ticks: Vec<_> = data
@@ -415,7 +482,7 @@ pub fn measure() {
                 r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 (start.elapsed().as_secs_f64() * 1e6, "cpu".into())
             };
-            if i == 0 || i == count - 1 {
+            if i == 0 || i == count - 1 || motion && matches!(i, 7 | 22 | 23 | 31) {
                 capture(&r, &format!("{out}/{name}-{i}.png"));
             }
             let bytes = if i == 0 || i == count - 1 {
@@ -423,7 +490,10 @@ pub fn measure() {
             } else {
                 0
             };
-            println!("{name},{i},{},{bytes},{us:.3},{passes}", DRAWS.get());
+            println!(
+                "{name},{i},{},{bytes},{us:.3},{cpu:.3},{passes}",
+                DRAWS.get()
+            );
         }
     }
     if let Some(report) = r.device.generate_allocator_report() {

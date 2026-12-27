@@ -5,7 +5,7 @@ import subprocess
 out = Path('target/glass') / sys.argv[1]
 out.mkdir(parents=True,exist_ok=False)
 with (out/'frames.csv').open('wb') as csv, (out/'resources.log').open('wb') as log:
-    subprocess.run(['target/debug/yt-reflect-ui',str(out)],stdout=csv,stderr=log,check=True)
+    subprocess.run([Path('target/debug/yt-reflect-ui.exe').resolve(),out],stdout=csv,stderr=log,check=True)
 
 from PIL import Image
 for raw in out.glob('*.png.raw'):
