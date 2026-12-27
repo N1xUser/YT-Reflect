@@ -1314,13 +1314,20 @@ impl Renderer {
                     glass.bounds.w + pad * 2.0,
                     glass.bounds.h + pad * 2.0,
                 );
-                self.quads.push(Quad {
-                    bounds: shadow_rect.physical(scale),
-                    color: [0.0, 0.0, 0.0, glass.shadow.clamp(0.0, 0.85) * glass.opacity],
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    style: [(glass.radius + 4.0) * scale, 7.0, pad * scale, 0.0],
-                    uv_clip: FULL_UV_CLIP,
-                });
+                let bounds = shadow_rect.physical(scale);
+                let parts = if glass.opacity >= 1.0 && self.quads.len() + 4 <= MAX_QUADS {
+                    visible_shadow(bounds, glass.bounds.physical(scale), glass.radius * scale)
+                } else {
+                    [Some(FULL_UV_CLIP), None, None, None]
+                };
+                self.quads
+                    .extend(parts.into_iter().flatten().map(|uv_clip| Quad {
+                        bounds,
+                        color: [0.0, 0.0, 0.0, glass.shadow.clamp(0.0, 0.85) * glass.opacity],
+                        uv: FULL_UV_CLIP,
+                        style: [(glass.radius + 4.0) * scale, 7.0, pad * scale, 0.0],
+                        uv_clip,
+                    }));
             }
         }
         let shadow_end = self.quads.len() as u32;
@@ -1900,6 +1907,24 @@ impl Renderer {
     }
 }
 
+fn visible_shadow(shadow: [f32; 4], panel: [f32; 4], radius: f32) -> [Option<[f32; 4]>; 4] {
+    let [x, y, w, h] = panel;
+    let inset = radius.min(w * 0.5).min(h * 0.5) * 0.3 + 3.0;
+    if (w - inset * 2.0) * (h - inset * 2.0) < 20_000.0 || w < inset * 2.0 {
+        return [Some(FULL_UV_CLIP), None, None, None];
+    }
+    let left = (x + inset - shadow[0]) / shadow[2];
+    let right = (x + w - inset - shadow[0]) / shadow[2];
+    let top = (y + inset - shadow[1]) / shadow[3];
+    let bottom = (y + h - inset - shadow[1]) / shadow[3];
+    [
+        Some([0.0, 0.0, 1.0, top]),
+        Some([0.0, top, left, bottom]),
+        Some([right, top, 1.0, bottom]),
+        Some([0.0, bottom, 1.0, 1.0]),
+    ]
+}
+
 fn glass_params(
     glass: Glass,
     opacity: f32,
@@ -2412,6 +2437,20 @@ mod tests {
             union(Some([4, 5, 2, 2]), Some([9, 1, 1, 1])),
             Some([4, 1, 6, 6])
         );
+    }
+
+    #[test]
+    fn shadows_only_skip_the_opaque_body_of_a_panel() {
+        use super::*;
+        let shadow = [84.0, 98.0, 632.0, 432.0];
+        let parts = visible_shadow(shadow, [100.0, 100.0, 600.0, 400.0], 40.0);
+        let [top, left, right, bottom] = parts.map(Option::unwrap);
+        assert_eq!([top[3], left[3]], [left[1], bottom[1]]);
+        assert_eq!([left[1], left[3]], [right[1], right[3]]);
+        assert!((left[2] * shadow[2] + shadow[0] - 115.0).abs() < 0.01);
+        assert!((right[0] * shadow[2] + shadow[0] - 685.0).abs() < 0.01);
+        let small = visible_shadow([0.0, 0.0, 68.0, 68.0], [16.0, 2.0, 36.0, 36.0], 18.0);
+        assert_eq!(small, [Some(FULL_UV_CLIP), None, None, None]);
     }
 
     #[test]

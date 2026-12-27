@@ -353,7 +353,11 @@ fn rectangle(
         vec2<f32>(1.0, 0.0),
         vec2<f32>(1.0, 1.0)
     )[id];
-    let local = k * bounds.zw;
+    var part = k;
+    if (u32(round(style.y)) == 7u) {
+        part = mix(uv_clip.xy, uv_clip.zw, k);
+    }
+    let local = part * bounds.zw;
     let px = local + bounds.xy;
     let ndc = px / screen.xy * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
     var at = k;
