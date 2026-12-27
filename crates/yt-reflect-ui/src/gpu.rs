@@ -326,7 +326,93 @@ impl FrameCache {
     }
 }
 
+type Clip = [u32; 4];
+
+fn intersection([x, y, w, h]: Clip, [u, v, a, b]: Clip) -> Option<Clip> {
+    let left = x.max(u);
+    let top = y.max(v);
+    let right = (x + w).min(u + a);
+    let bottom = (y + h).min(v + b);
+    (right > left && bottom > top).then(|| [left, top, right - left, bottom - top])
+}
+
+fn damage(old: &[Quad], new: &[Quad], full: Clip) -> Option<Clip> {
+    if old.len() != new.len() {
+        return Some(full);
+    }
+    let [_, _, width, height] = full;
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    for (a, b) in old.iter().zip(new) {
+        if bytemuck::bytes_of(a) == bytemuck::bytes_of(b) {
+            continue;
+        }
+        for [x, y, w, h] in [a.bounds, b.bounds] {
+            left = left.min((x.min(x + w).floor() as u32).saturating_sub(1));
+            top = top.min((y.min(y + h).floor() as u32).saturating_sub(1));
+            right = right.max(((x.max(x + w).ceil() as u32).saturating_add(1)).min(width));
+            bottom = bottom.max(((y.max(y + h).ceil() as u32).saturating_add(1)).min(height));
+        }
+    }
+    (right > left && bottom > top).then(|| [left, top, right - left, bottom - top])
+}
+
+struct Composition {
+    view: TextureView,
+    group: BindGroup,
+    quads: Vec<Quad>,
+    shadow_count: usize,
+    optics: Vec<u8>,
+    clips: Vec<Option<Clip>>,
+}
+
+impl Composition {
+    fn new(assets: &TargetAssets<'_>, config: &wgpu::SurfaceConfiguration) -> Self {
+        let view = texture(
+            assets.device,
+            "Composition",
+            config.width,
+            config.height,
+            config.format,
+            TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&Default::default());
+        Self {
+            group: assets.scene_group(&view),
+            view,
+            quads: Vec::new(),
+            shadow_count: 0,
+            optics: Vec::new(),
+            clips: Vec::new(),
+        }
+    }
+
+    fn update(
+        &mut self,
+        quads: &[Quad],
+        shadow_count: usize,
+        optics: &[u8],
+        clips: &[Option<Clip>],
+        full: Clip,
+    ) -> Option<Clip> {
+        let area =
+            if self.shadow_count != shadow_count || self.optics != optics || self.clips != clips {
+                self.shadow_count = shadow_count;
+                self.optics.clear();
+                self.optics.extend_from_slice(optics);
+                self.clips.clear();
+                self.clips.extend_from_slice(clips);
+                Some(full)
+            } else {
+                damage(&self.quads, quads, full)
+            };
+        self.quads.clear();
+        self.quads.extend_from_slice(quads);
+        area
+    }
+}
+
 struct Targets {
+    composition: Option<Composition>,
     cache: FrameCache,
     scene: TextureView,
     glass_color: TextureView,
@@ -782,6 +868,10 @@ impl Renderer {
         let assets = self.assets();
         let scene_group = assets.scene_group(&assets.empty.create_view(&Default::default()));
         let present_group = assets.scene_group(&self.targets.scene);
+        if let Some(history) = &self.targets.composition {
+            let group = assets.scene_group(&history.view);
+            self.targets.composition.as_mut().unwrap().group = group;
+        }
         self.targets.scene_group = scene_group;
         self.targets.present_group = present_group;
     }
@@ -1082,7 +1172,8 @@ impl Renderer {
             a: 1.0,
         };
         let cache = &mut self.targets.cache;
-        if cache.update_base(scene.background, &self.quads[..base_end as usize]) {
+        let base_changed = cache.update_base(scene.background, &self.quads[..base_end as usize]);
+        if base_changed {
             let mut pass = pass_with_clear(&mut render, &self.targets.scene, bg);
             if base_end > 0 {
                 pass.set_pipeline(&self.base_rectangle_pipeline);
@@ -1150,15 +1241,42 @@ impl Renderer {
             }
         }
         let surface_view = surface.texture.create_view(&Default::default());
-        {
-            let mut pass = pass_with_clear(&mut render, &surface_view, bg);
+        let full = [0, 0, width, height];
+        if base_changed {
+            self.targets.composition = None;
+        } else if self.targets.composition.is_none() {
+            self.targets.composition = Some(Composition::new(&self.assets(), &self.config));
+        }
+        let history = &mut self.targets.composition;
+        let mut all_clips = [None; MAX_GLASS + MAX_EDGE_BLURS];
+        all_clips[..MAX_GLASS].copy_from_slice(&clips);
+        all_clips[MAX_GLASS..].copy_from_slice(&edge_clips);
+        let area = match history {
+            Some(frame) => frame.update(
+                &self.quads[base_end as usize..],
+                (shadow_end - base_end) as usize,
+                &self.optics_upload[..optics_end],
+                &all_clips,
+                full,
+            ),
+            None => Some(full),
+        };
+        if let Some(region @ [rx, ry, rw, rh]) = area {
+            let target = history.as_ref().map_or(&surface_view, |frame| &frame.view);
+            let load = if region == full {
+                LoadOp::Clear(bg)
+            } else {
+                LoadOp::Load
+            };
+            let mut pass = color_pass(&mut render, target, load);
+            pass.set_scissor_rect(rx, ry, rw, rh);
             pass.set_pipeline(&self.surface_pipeline);
             pass.set_bind_group(0, &self.targets.present_group, &[]);
             pass.draw(0..3, 0..1);
             if !scene.edge_blurs.is_empty() {
                 pass.set_pipeline(&self.edge_blur_pipeline);
                 for (i, clip) in edge_clips.into_iter().enumerate() {
-                    if let Some([x, y, w, h]) = clip {
+                    if let Some([x, y, w, h]) = clip.and_then(|c| intersection(c, region)) {
                         pass.set_scissor_rect(x, y, w, h);
                         pass.set_bind_group(
                             0,
@@ -1168,7 +1286,7 @@ impl Renderer {
                         pass.draw(0..3, 0..1);
                     }
                 }
-                pass.set_scissor_rect(0, 0, width, height);
+                pass.set_scissor_rect(rx, ry, rw, rh);
             }
             if shadow_end > base_end {
                 pass.set_pipeline(&self.rectangle_pipeline);
@@ -1178,9 +1296,11 @@ impl Renderer {
             }
             if !scene.glass.is_empty() {
                 for (i, clip) in clips.iter().enumerate() {
-                    if let Some([x, y, w, h]) = *clip {
+                    if let Some(panel) = *clip
+                        && let Some([x, y, w, h]) = intersection(panel, region)
+                    {
                         pass.set_scissor_rect(x, y, w, h);
-                        if is_small_glass(w, h) {
+                        if is_small_glass(panel[2], panel[3]) {
                             pass.set_pipeline(&self.glass_direct_pipeline);
                             pass.set_bind_group(
                                 0,
@@ -1198,7 +1318,7 @@ impl Renderer {
                         pass.draw(0..3, 0..1);
                     }
                 }
-                pass.set_scissor_rect(0, 0, width, height);
+                pass.set_scissor_rect(rx, ry, rw, rh);
             }
             if overlay_end > shadow_end {
                 pass.set_pipeline(&self.rectangle_pipeline);
@@ -1206,6 +1326,15 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.instances.slice(..));
                 pass.draw(0..6, shadow_end..overlay_end);
             }
+        }
+        if let Some(frame) = history {
+            full_pass(
+                &mut render,
+                &surface_view,
+                &self.surface_pipeline,
+                &frame.group,
+                &[],
+            );
         }
         self.staging.finish();
         self.queue.submit([render.finish()]);
@@ -1784,6 +1913,7 @@ impl Targets {
         let present_group = assets.scene_group(&scene);
         let glass_composite_group = assets.glass_group(&glass_color, &empty_view);
         Self {
+            composition: None,
             cache: FrameCache::default(),
             scene,
             glass_color,
@@ -1952,6 +2082,14 @@ fn pass_with_clear<'a>(
     target: &'a TextureView,
     clear: wgpu::Color,
 ) -> wgpu::RenderPass<'a> {
+    color_pass(encoder, target, LoadOp::Clear(clear))
+}
+
+fn color_pass<'a>(
+    encoder: &'a mut CommandEncoder,
+    target: &'a TextureView,
+    load: LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("YT-Reflect surface"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -1959,7 +2097,7 @@ fn pass_with_clear<'a>(
             resolve_target: None,
             depth_slice: None,
             ops: wgpu::Operations {
-                load: LoadOp::Clear(clear),
+                load,
                 store: StoreOp::Store,
             },
         })],
@@ -1996,6 +2134,28 @@ mod tests {
         assert!(cache.update_blur(1.2));
         cache.background = None;
         assert!(cache.update_base([1.0; 4], &[]));
+    }
+
+    #[test]
+    fn moving_quads_damage_both_positions() {
+        use super::*;
+        let full = [0, 0, 100, 80];
+        let a = Quad {
+            bounds: [-1.0, 2.5, 5.0, 4.0],
+            ..Quad::zeroed()
+        };
+        let b = Quad {
+            bounds: [80.0, 20.0, 9.0, 9.0],
+            ..a
+        };
+        assert_eq!(damage(&[a], &[a], full), None);
+        assert_eq!(damage(&[a], &[b], full), Some([0, 1, 90, 29]));
+        assert_eq!(damage(&[a], &[], full), Some(full));
+        assert_eq!(intersection([0, 0, 20, 20], [20, 0, 4, 20]), None);
+        assert_eq!(
+            intersection([0, 0, 20, 20], [10, 10, 20, 20]),
+            Some([10, 10, 10, 10])
+        );
     }
 
     #[test]

@@ -85,6 +85,9 @@ fn memory(r: &Renderer, name: &str) -> u64 {
         r.targets.glass_color.texture(),
     ];
     textures.extend(r.targets.blur[..3].iter().map(TextureView::texture));
+    if let Some(frame) = &r.targets.composition {
+        textures.push(frame.view.texture());
+    }
     if let Some(f) = &r.wallpaper_filter {
         textures.extend(f.views.iter().map(TextureView::texture));
     }
@@ -396,7 +399,11 @@ pub fn measure() {
             if i == 0 || i == count - 1 {
                 capture(&r, &format!("{out}/{name}-{i}.png"));
             }
-            let bytes = if i == 0 { memory(&r, &name) } else { 0 };
+            let bytes = if i == 0 || i == count - 1 {
+                memory(&r, &name)
+            } else {
+                0
+            };
             println!("{name},{i},{},{bytes},{us:.3},{passes}", DRAWS.get());
         }
     }

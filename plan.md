@@ -21,7 +21,7 @@ Este archivo es la bitácora de trabajo. Leer primero el apartado de relevo y el
 - [x] 0.6 Crear casos deterministas, instrumentar pases, guardar PNG, tiempos, recuentos y memoria.
 - [x] 0.7 Verificar la repetibilidad del original. Publicar tabla inicial antes de optimizar.
 - [x] 1.1 Comprobar las causas de redraw. Conservar Wait y los plazos útiles. Corregir solo despertares con evidencia.
-- [ ] 1.2 Medir caché de base, blur y vidrio escalado. Probar invalidaciones.
+- [x] 1.2 Medir caché de base, blur y vidrio escalado. Probar invalidaciones.
 - [ ] 1.3 Evaluar regiones sucias en composición final con progreso animado. Conservar solo si compensa la memoria y el tiempo de copia.
 - [ ] 2.1 Medir cuánto queda de blur y composición al cambiar realmente el fondo. Evaluar recortes con margen conservador.
 - [ ] 2.2 Evaluar interior plano y AA. Mantener todas las muestras donde cambien el resultado.
@@ -141,3 +141,6 @@ Intel UHD DX12, 1280 × 820, DPI 1, BGRA8 sRGB, 52,083332 ns por tick. Base de 2
 
 - 6ea3975 verificado. 110 imágenes idénticas, tests aprobados y mismos dos errores de Clippy. Evidencia en target/glass/6ea3975 y target/6ea3975-*.log.
 - 1.2 en validación. Se compara la base ya transformada, se conserva la pirámide por tap y se compara la óptica del vidrio escalado con sus recortes. Las sustituciones de imagen, el reciclaje de glifos y los cambios de fondo invalidan la base. Ver corrida cache.
+- 3ddaf66, corrida cache. Home 348,44 µs, Song 640,05, Lyrics 1625,83 y Settings 417,92. Error máximo 0, tests correctos, mismos dos errores anteriores de Clippy. Para regenerar la referencia de 21d6c68 usar herramientas del commit 6ea3975.
+- 1.3 en validación. Cuando la base se estabiliza se guarda la composición en el formato de salida y se presenta con un pase de pantalla completa. Se repinta todo si cambian ópticas, recortes o cantidad de quads. El inventario cuenta el máximo entre primer y último frame. Ver corrida damage.
+- Primer ensayo de damage rechazado. Error máximo 53 en 929 píxeles por clasificar el vidrio según el recorte sucio. Se corrigió usando siempre el área original del panel para elegir el pipeline. Validar damage2 antes de continuar.
