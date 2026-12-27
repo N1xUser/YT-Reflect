@@ -74,8 +74,9 @@ fn blur_taps(len: usize, sigma: f32, pad: usize) -> Vec<Vec<(usize, f32)>> {
             if weight > 0.0 {
                 let texel = at.clamp(0.5, end - 0.5) - 0.5;
                 let first = texel as usize;
-                taps.push((first, weight * (1.0 - texel.fract())));
-                taps.push(((first + 1).min(len - 1), weight * texel.fract()));
+                let blend = (texel.fract() * 256.0).round() / 256.0;
+                taps.push((first, weight * (1.0 - blend)));
+                taps.push(((first + 1).min(len - 1), weight * blend));
             }
         }
         for tap in taps {
@@ -98,17 +99,18 @@ fn blur_glyph(bitmap: &[u8], width: usize, height: usize, blur: f32) -> (Vec<u8>
         }));
     }
     let stride = columns.len();
-    let mut out = Vec::with_capacity(stride * rows.len());
-    for taps in &rows {
-        out.extend((0..stride).map(|x| {
+    let mut out = vec![0; stride * 2 * rows.len()];
+    for (line, taps) in out.chunks_exact_mut(stride * 2).zip(&rows) {
+        let (high, low) = line.split_at_mut(stride);
+        for x in 0..stride {
             let ink: f32 = taps
                 .iter()
                 .map(|&(i, weight)| lines[i * stride + x] * weight)
                 .sum();
-            (ink * 255.0).sqrt().round() as u8
-        }));
+            [high[x], low[x]] = ((ink * 256.0).round() as u16).to_be_bytes();
+        }
     }
-    (out, stride as u32, rows.len() as u32)
+    (out, stride as u32 * 2, rows.len() as u32)
 }
 
 pub fn blur_pad(blur: f32) -> f32 {
@@ -253,7 +255,7 @@ impl TextAtlas {
         let uv = [
             self.x as f32 / ATLAS as f32,
             (self.page * PAGE + self.y) as f32 / ATLAS as f32,
-            w as f32 / ATLAS as f32,
+            if blur > 0.0 { w / 2 } else { w } as f32 / ATLAS as f32,
             h as f32 / ATLAS as f32,
         ];
         if w > 0 && h > 0 {
@@ -631,13 +633,15 @@ mod tests {
         let blur = 1.44;
         let pad = blur_pad(blur) as usize;
         let (mask, w, h) = blur_glyph(&[255; 21 * 17], 21, 17, blur);
-        assert_eq!([w as usize, h as usize], [21 + pad * 2, 17 + pad * 2]);
-        let at = |x: usize, y: usize| i32::from(mask[y * w as usize + x]);
+        assert_eq!([w as usize, h as usize], [42 + pad * 4, 17 + pad * 2]);
+        let row = w as usize;
+        let w = w / 2;
+        let at = |x: usize, y: usize| i32::from(mask[y * row + x]);
         assert_eq!(at(w as usize / 2, h as usize / 2), 255);
         for y in 0..h as usize {
             for x in 0..w as usize {
                 let mirrored = at(w as usize - 1 - x, y);
-                assert!((at(x, y).pow(2) - mirrored.pow(2)).abs() <= 12 * 255);
+                assert!((at(x, y) - mirrored).abs() <= 12);
             }
         }
         assert!(at(0, h as usize / 2) < at(pad, h as usize / 2));

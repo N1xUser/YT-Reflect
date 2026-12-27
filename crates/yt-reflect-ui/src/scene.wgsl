@@ -385,8 +385,12 @@ fn ink(v: Vertex) -> @location(0) vec4<f32> {
     var rgb = v.color.rgb;
     var alpha = v.color.a * coverage;
     if (kind == 1u) {
-        let ink = textureSampleLevel(glyphs, linear, glyph_uv, page, 0.0).r;
-        alpha = v.color.a * select(ink, ink * ink, v.style.w > 0.0);
+        var mask = textureSampleLevel(glyphs, linear, glyph_uv, page, 0.0).r;
+        if (v.style.w > 0.0) {
+            let low = glyph_uv + vec2<f32>((v.uv_clip.z - v.uv_clip.x) * uv_scale.x, 0.0);
+            mask += textureSampleLevel(glyphs, linear, low, page, 0.0).r / 256.0;
+        }
+        alpha = v.color.a * mask;
     } else if (kind == 2u) {
         let photo = textureSampleLevel(artwork, linear, v.uv, 0.0);
         rgb = photo.rgb;
