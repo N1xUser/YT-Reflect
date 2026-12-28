@@ -921,6 +921,12 @@ pub fn hover_target_at(hits: &[Hit], x: f32, y: f32) -> Option<(Rect, f32)> {
         | UiAction::OpenDownloadsFolder
         | UiAction::RestoreHidden
         | UiAction::OpenSettingsTab(_) => Some((hit.bounds, SEGMENT_RADIUS)),
+        // The same actions also have round buttons, which are glass already.
+        UiAction::SetDrawer(_) | UiAction::OpenSettings | UiAction::OpenAccountSettings
+            if hit.bounds.w > hit.bounds.h * 1.1 =>
+        {
+            Some((hit.bounds, SEGMENT_RADIUS))
+        }
         _ => None,
     }
 }
@@ -1173,9 +1179,7 @@ pub fn compose_ui(
                 0.0
             };
         compose_now_playing_toast(scene, area_w, state, &pal);
-        if state.anim.hover_alpha.value > 0.02 {
-            compose_hover_highlight(scene, state, Rect::new(0.0, 0.0, width, height));
-        }
+        compose_hover_glass(scene, state, Rect::new(0.0, 0.0, width, height), None);
         if let Some(menu) = &state.context_menu {
             compose_context_menu(scene, hits, width, height, menu, state, &pal);
         }
@@ -1333,6 +1337,7 @@ fn compose_shell(
 
     scene.set_layer(Layer::Base);
     compose_app_background(scene, width, height, state);
+    let page_start = scene.base_elements.len();
 
     // The page ends where the header starts, so nothing scrolls behind the search field.
     let content = Rect::new(sidebar_w, HEADER_H, width - sidebar_w, height - HEADER_H);
@@ -1403,16 +1408,7 @@ fn compose_shell(
         state,
         pal,
     );
-    if state.anim.hover_alpha.value > 0.02 {
-        let hover_x = state.anim.hover_x.value + state.anim.hover_w.value * 0.5;
-        let area = if hover_x < sidebar_w {
-            sidebar_rect
-        } else {
-            content
-        };
-        compose_hover_highlight(scene, state, area);
-    }
-
+    let mut drawer_x = width;
     if has_drawer {
         let slide_off = (1.0 - drawer_anim) * (full_drawer_w + 28.0);
         let wobble_y = (drawer_anim - 1.0) * -8.0;
@@ -1427,9 +1423,26 @@ fn compose_shell(
             full_drawer_w,
             bottom - HEADER_H - 8.0,
         );
+        drawer_x = drawer_rect.x;
         metrics.drawer_rect = Some(drawer_rect);
         metrics.max_drawer_scroll_y =
             compose_drawer(scene, hits, drawer_rect, active_drawer, state, pal);
+    }
+
+    if let Some((lens, _)) = hover_lens(state) {
+        let middle = lens.x + lens.w * 0.5;
+        let (area, content) = if middle < sidebar_w {
+            (sidebar_rect, None)
+        } else if middle > drawer_x {
+            (metrics.drawer_rect.unwrap_or(content), None)
+        } else {
+            let bottom = pal.dock_top.min(height);
+            (
+                Rect::new(sidebar_w, HEADER_H, drawer_x - sidebar_w, bottom - HEADER_H),
+                Some(page_start),
+            )
+        };
+        compose_hover_glass(scene, state, area, content);
     }
 }
 
@@ -1498,21 +1511,69 @@ fn compose_startup_splash(
     });
 }
 
-/// Follows the pointer from one item to the next. It is a flat light and not a lens, because a
-/// lens bends the text below it.
-fn compose_hover_highlight(scene: &mut Scene, state: &UiViewState, area: Rect) {
-    let a = state.anim.hover_alpha.value.clamp(0.0, 1.0);
-    let w = state.anim.hover_w.value;
-    let h = state.anim.hover_h.value;
-    if a <= 0.02 || w < 8.0 || h < 8.0 {
+/// The rectangle of the lens that follows the pointer from one item to the next.
+fn hover_lens(state: &UiViewState) -> Option<(Rect, f32)> {
+    let anim = &state.anim;
+    let opacity = anim.hover_alpha.value.clamp(0.0, 1.0);
+    let (w, h) = (anim.hover_w.value, anim.hover_h.value);
+    (opacity > 0.02 && w >= 8.0 && h >= 8.0).then(|| {
+        (
+            Rect::new(anim.hover_x.value, anim.hover_y.value, w, h),
+            opacity,
+        )
+    })
+}
+
+/// How much of `bounds` is covered by `other`, from 0 to 1.
+fn covered_share(bounds: Rect, other: Rect) -> f32 {
+    let shared = bounds.intersection(other);
+    (shared.w.max(0.0) * shared.h.max(0.0) / (bounds.w * bounds.h).max(1.0)).clamp(0.0, 1.0)
+}
+
+/// The dark plate of a card, which clears as the lens arrives so the glass shows the page.
+fn card_plate_opacity(state: &UiViewState, card: Rect) -> f32 {
+    hover_lens(state).map_or(1.0, |(lens, opacity)| {
+        1.0 - opacity * covered_share(card, lens)
+    })
+}
+
+/// `content` is where the page starts in the base layer. Text and pictures from there on are
+/// drawn above the lens, so it only bends what is behind them.
+fn compose_hover_glass(scene: &mut Scene, state: &UiViewState, area: Rect, content: Option<usize>) {
+    let Some((bounds, opacity)) = hover_lens(state) else {
         return;
+    };
+    let radius = state
+        .anim
+        .hover_r
+        .value
+        .clamp(0.0, bounds.w.min(bounds.h) * 0.5);
+    // Over an item that is glass itself, like the song that plays, the lens keeps its color.
+    let mut tint = color(state.glass_config.surface_tint, 0.30);
+    for glass in &scene.glass {
+        if glass.bounds.w <= bounds.w * 1.5 && glass.bounds.h <= bounds.h * 1.5 {
+            let share = covered_share(bounds, glass.bounds);
+            for (value, other) in tint.iter_mut().zip(glass.tint) {
+                *value += (other - *value) * share;
+            }
+        }
     }
-    let bounds = Rect::new(state.anim.hover_x.value, state.anim.hover_y.value, w, h);
-    let radius = state.anim.hover_r.value.clamp(0.0, w.min(h) * 0.5);
-    scene.with_clip(area, |scene| {
-        scene.solid(bounds, radius, color(0xFFFFFF, 0.04 * a));
-        scene.border(bounds, radius, 1.0, color(0xFFFFFF, 0.16 * a));
-    });
+    scene.glass_below_content(
+        Glass {
+            bounds,
+            radius,
+            tint,
+            lens: 18.0,
+            rim: 0.34,
+            saturation: 1.50,
+            aberration: 0.05,
+            shadow: 0.14,
+            is_side_panel: false,
+        },
+        opacity,
+        area,
+        content,
+    );
 }
 
 fn compose_app_background(scene: &mut Scene, width: f32, height: f32, state: &UiViewState) {
@@ -2021,13 +2082,12 @@ fn compose_top_picks_row(
             || more_hover;
         let hovered = hovered && rect.contains(state.cursor[0], state.cursor[1]);
 
-        scene.solid(rect, 18.0, color(0x13151C, 0.96));
+        let mut plate = pal.card_plate;
+        let plate_opacity = card_plate_opacity(state, rect);
+        plate[3] *= plate_opacity;
+        scene.solid(rect, 18.0, color(0x13151C, 0.96 * plate_opacity));
         scene.image(art_r, 18.0, card.image);
-        scene.solid(
-            Rect::new(cx, y0 + card_w - 6.0, card_w, 58.0),
-            16.0,
-            pal.card_plate,
-        );
+        scene.solid(Rect::new(cx, y0 + card_w - 6.0, card_w, 58.0), 16.0, plate);
         scene.text_styled(
             Rect::new(cx + 12.0, y0 + card_w + 8.0, card_w - 24.0, 20.0),
             14.0,
@@ -3421,15 +3481,9 @@ fn compose_artist(
             kind: latest.kind,
             id: latest.id.clone(),
         };
-        scene.solid(
-            card,
-            18.0,
-            if is_hovered(&state.hover, &action) {
-                pal.surface_hover
-            } else {
-                pal.surface
-            },
-        );
+        let mut plate = pal.surface;
+        plate[3] *= card_plate_opacity(state, card);
+        scene.solid(card, 18.0, plate);
         scene.image(
             Rect::new(card.x + 10.0, card.y + 10.0, 68.0, 68.0),
             12.0,
@@ -8171,44 +8225,113 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hovered_cards_are_never_seen_through_a_lens() {
+    fn hover_glass_bends_the_page_but_not_its_pictures_and_words() {
         let playlist = UiPlaylistRef {
             id: "playlist".into(),
             title: "Playlist".into(),
             image: Some(TextureId(17)),
             ..Default::default()
         };
-        let mut state = UiViewState {
-            route: Route::LibrarySection(LibraryFilter::Stats),
-            playlists: std::slice::from_ref(&playlist),
+        let card = UiCard {
+            id: "card".into(),
+            title: "Card".into(),
+            image: Some(TextureId(18)),
             ..Default::default()
         };
-        let bounds = Rect::new(220.0, 58.0, 1100.0, 840.0);
-        let pal = Palette::from_config(&state.glass_config, 840.0);
+        let track = UiTrack {
+            id: "track".into(),
+            title: "Track".into(),
+            image: Some(TextureId(19)),
+            ..Default::default()
+        };
+        let shelf = UiShelf {
+            title: "Shelf".into(),
+            cards: vec![card.clone()],
+            ..Default::default()
+        };
+        let mut state = UiViewState {
+            playlists: std::slice::from_ref(&playlist),
+            radio_cards: std::slice::from_ref(&card),
+            library_albums: std::slice::from_ref(&card),
+            home_shelves: std::slice::from_ref(&shelf),
+            speed_dial: std::slice::from_ref(&track),
+            library_tracks: vec![track.clone()],
+            ..Default::default()
+        };
         let mut scene = Scene::default();
         let mut hits = Vec::new();
-        let actions = [
-            UiAction::OpenLibrarySection(LibraryFilter::Stats),
-            UiAction::OpenPlaylist(playlist.id.clone()),
-        ];
-        for action in actions {
-            scene.reset();
-            scene.set_layer(Layer::Base);
-            hits.clear();
-            state.hover = None;
-            compose_library(&mut scene, &mut hits, bounds, 900.0, &state, &pal);
-            let card = hits.iter().find(|hit| hit.action == action).unwrap().bounds;
-            state.cursor = [card.x + 10.0, card.y + 10.0];
-            state.hover = Some(action);
-            scene.reset();
-            scene.set_layer(Layer::Base);
-            hits.clear();
-            compose_library(&mut scene, &mut hits, bounds, 900.0, &state, &pal);
-            assert!(scene.glass.iter().all(|glass| {
-                let shared = glass.bounds.intersection(card);
-                shared.w <= 0.0 || shared.h <= 0.0
-            }));
+        let mut lenses = 0;
+        for route in [
+            Route::Tab(NavTab::Home),
+            Route::Tab(NavTab::Radio),
+            Route::Tab(NavTab::Library),
+            Route::LibrarySection(LibraryFilter::All),
+            Route::Settings,
+        ] {
+            state.route = route;
+            state.anim.clear_hover();
+            compose_ui(&mut scene, &mut hits, 1600.0, 900.0, &state);
+            let targets: Vec<_> = hits
+                .iter()
+                .filter_map(|hit| {
+                    let [x, y] = [
+                        hit.bounds.x + hit.bounds.w * 0.5,
+                        hit.bounds.y + hit.bounds.h * 0.5,
+                    ];
+                    hover_target_at(&hits, x, y)
+                })
+                .collect();
+            for (lens, radius) in targets {
+                state.anim.clear_hover();
+                state
+                    .anim
+                    .set_hover_target(Some((lens.x, lens.y, lens.w, lens.h, radius)));
+                state.anim.hover_alpha.snap(1.0);
+                compose_ui(&mut scene, &mut hits, 1600.0, 900.0, &state);
+                let glass = scene
+                    .glass
+                    .iter()
+                    .find(|glass| glass.clear)
+                    .expect("a lens under the pointer");
+                let seen = glass.bounds.intersection(glass.clip.unwrap());
+                lenses += 1;
+                // Settings keep the page they cover in the same layer, below an opaque sheet.
+                let start = scene
+                    .base_elements
+                    .iter()
+                    .rposition(|element| {
+                        matches!(element, crate::Element::Solid { bounds, .. }
+                            if state.route == Route::Settings
+                                && bounds.w > 700.0
+                                && bounds.h > 700.0)
+                    })
+                    .unwrap_or(0);
+                let mut clip = None;
+                for element in &scene.base_elements[start..] {
+                    let bounds = match element {
+                        crate::Element::Clip(bounds) => {
+                            clip = *bounds;
+                            continue;
+                        }
+                        crate::Element::Image { bounds, .. }
+                        | crate::Element::Icon { bounds, .. } => *bounds,
+                        crate::Element::Text { x, y, size, .. } => {
+                            Rect::new(*x, *y, size * 2.0, *size)
+                        }
+                        _ => continue,
+                    };
+                    let shared = clip
+                        .map_or(bounds, |clip| bounds.intersection(clip))
+                        .intersection(seen);
+                    assert!(
+                        shared.w <= 0.0 || shared.h <= 0.0,
+                        "{:?} at {bounds:?} is behind the lens at {seen:?}",
+                        state.route
+                    );
+                }
+            }
         }
+        assert!(lenses > 40, "only {lenses} lenses");
     }
 
     #[test]

@@ -1242,8 +1242,11 @@ impl Renderer {
         let mut clips = [None; MAX_GLASS];
         let mut lens_reach = 0.0f32;
         for (i, glass) in scene.glass.iter().take(MAX_GLASS).enumerate() {
-            let (optics, clip) =
+            let (mut optics, clip) =
                 glass_params(glass.style, glass.opacity, cfg, scale, width, height);
+            if glass.clear && optics.legibility[0] > 0.0 {
+                optics.legibility = [0.22, 0.0, 0.0, 0.0];
+            }
             lens_reach = lens_reach.max(optics.optics[1].abs() * 1.5 + 3.0);
             clips[i] = match glass.clip {
                 Some(limit) => {

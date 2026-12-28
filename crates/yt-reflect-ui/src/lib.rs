@@ -1142,6 +1142,7 @@ impl Glass {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Element {
     Clip(Option<Rect>),
     Logo {
@@ -1223,6 +1224,55 @@ pub(crate) enum Element {
     },
 }
 
+fn overlaps(a: Rect, b: Rect) -> bool {
+    let shared = a.intersection(b);
+    shared.w > 0.0 && shared.h > 0.0
+}
+
+impl Element {
+    /// Where it draws, or nothing for clips and the pictures that fill the background.
+    fn content_bounds(&self) -> Option<Rect> {
+        match self {
+            Self::Clip(_) | Self::Wallpaper { .. } | Self::SoftArtwork { .. } => None,
+            Self::Logo { bounds, .. }
+            | Self::Solid { bounds, .. }
+            | Self::Border { bounds, .. }
+            | Self::Shadow { bounds, .. }
+            | Self::Artwork { bounds, .. }
+            | Self::Image { bounds, .. }
+            | Self::Icon { bounds, .. }
+            | Self::WavyBar { bounds, .. } => Some(*bounds),
+            Self::Bar {
+                from,
+                to,
+                thickness,
+                ..
+            } => Some(
+                Rect::new(
+                    from[0].min(to[0]),
+                    from[1].min(to[1]),
+                    (from[0] - to[0]).abs(),
+                    (from[1] - to[1]).abs(),
+                )
+                .inset(-thickness),
+            ),
+            Self::Text {
+                x, y, size, width, ..
+            } => Some(Rect::new(*x, *y, *width, size * 1.35)),
+        }
+    }
+
+    /// Something to look at or read, unlike the plates below it. A light plate counts, because
+    /// the text on it is dark.
+    fn is_content(&self) -> bool {
+        match self {
+            Self::Solid { ink, .. } => ink[3] > 0.6 && luminance(*ink) > 0.5,
+            Self::Border { .. } | Self::Shadow { .. } => false,
+            _ => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct EdgeBlur {
     pub bounds: Rect,
@@ -1239,6 +1289,8 @@ pub(crate) struct SceneGlass {
     pub(crate) style: Glass,
     pub(crate) opacity: f32,
     pub(crate) clip: Option<Rect>,
+    /// Nothing to read is seen through it, so its middle may bend a sharp picture.
+    pub(crate) clear: bool,
 }
 
 impl std::ops::Deref for SceneGlass {
@@ -1250,7 +1302,7 @@ impl std::ops::Deref for SceneGlass {
 }
 
 pub const APP_NAME: &str = "Youtube Reflect";
-pub const APP_VERSION: &str = "2.0.1";
+pub const APP_VERSION: &str = "2.0.2";
 
 pub fn app_logo() -> ArtworkPixels {
     ArtworkPixels::decode_with_max(include_bytes!("../assets/yt-reflect.webp"), 96)
@@ -1420,7 +1472,74 @@ impl Scene {
             style,
             opacity: 1.0,
             clip: self.clip,
+            clear: false,
         });
+    }
+
+    /// A lens that bends the page but not its pictures and words, which are drawn on top of it.
+    /// `content` is where the page starts in the base layer, after its background.
+    pub(crate) fn glass_below_content(
+        &mut self,
+        style: Glass,
+        opacity: f32,
+        area: Rect,
+        content: Option<usize>,
+    ) {
+        if let Some(from) = content {
+            self.lift_content(from, style.bounds.inset(-8.0), area);
+        }
+        self.glass.push(SceneGlass {
+            style,
+            opacity,
+            clip: Some(area),
+            clear: true,
+        });
+    }
+
+    fn lift_content(&mut self, from: usize, lens: Rect, area: Rect) {
+        let below = area.y + area.h;
+        let rest = Rect::new(-1.0e5, below, 2.0e5, 1.0e5);
+        let mut clip = None;
+        let mut lifted = Vec::new();
+        let mut covered: Vec<Rect> = Vec::new();
+        let tail = self
+            .base_elements
+            .split_off(from.min(self.base_elements.len()));
+        for element in tail {
+            if let Element::Clip(bounds) = element {
+                clip = bounds;
+                self.base_elements.push(element);
+                continue;
+            }
+            let Some(bounds) = element.content_bounds() else {
+                self.base_elements.push(element);
+                continue;
+            };
+            let visible = clip.map_or(bounds, |clip| bounds.intersection(clip));
+            let lifts = overlaps(visible, lens)
+                && (element.is_content() || covered.iter().any(|other| overlaps(visible, *other)));
+            if !lifts {
+                self.base_elements.push(element);
+                continue;
+            }
+            covered.push(visible);
+            // What the player bar covers stays below its glass.
+            if visible.y + visible.h > below {
+                self.base_elements.push(Element::Clip(Some(
+                    clip.map_or(rest, |clip| clip.intersection(rest)),
+                )));
+                self.base_elements.push(element.clone());
+                self.base_elements.push(Element::Clip(clip));
+            }
+            lifted.push(Element::Clip(Some(
+                clip.map_or(area, |clip| clip.intersection(area)),
+            )));
+            lifted.push(element);
+        }
+        if !lifted.is_empty() {
+            lifted.push(Element::Clip(None));
+            self.elements.splice(0..0, lifted);
+        }
     }
 
     pub(crate) fn with_opacity<T>(

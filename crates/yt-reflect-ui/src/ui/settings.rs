@@ -300,6 +300,7 @@ pub(super) fn compose_settings_sheet(
     };
     let under_header = Rect::new(header.x, header.y, header.w, body.y + body.h - header.y);
     let first_hit = hits.len();
+    let page_start = scene.base_elements.len();
     let content_h = scene.with_clip(under_header, |scene| {
         let top = body.y + 10.0 - state.scroll_y;
         let tab = state.settings_tab;
@@ -327,9 +328,6 @@ pub(super) fn compose_settings_sheet(
             state,
             &inner,
         );
-        if state.anim.hover_alpha.value > 0.02 {
-            compose_hover_highlight(scene, state, body);
-        }
         bottom - top
     });
     clip_hits(hits, first_hit, body);
@@ -413,6 +411,14 @@ pub(super) fn compose_settings_sheet(
         );
     }
     let nav_h = compose_settings_nav(scene, hits, nav, compact, state, pal);
+    if let Some((lens, _)) = hover_lens(state) {
+        let (area, content) = if lens.x + lens.w * 0.5 < nav.x + nav.w {
+            (nav, None)
+        } else {
+            (body, Some(page_start))
+        };
+        compose_hover_glass(scene, state, area, content);
+    }
     SheetScroll {
         content: (content_h + 34.0 - body.h).max(0.0),
         nav: nav_h,
