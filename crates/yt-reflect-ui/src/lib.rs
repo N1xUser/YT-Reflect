@@ -845,19 +845,100 @@ pub enum SettingsTab {
     PlayerLyrics,
     Equalizer,
     Discord,
+    General,
+    Downloads,
+    Shortcuts,
+    Playback,
+    About,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 13] = [
+        Self::General,
+        Self::Downloads,
+        Self::Shortcuts,
         Self::Account,
+        Self::Discord,
         Self::LiquidGlass,
-        Self::Graphics,
         Self::Background,
         Self::PlayerLyrics,
+        Self::Playback,
         Self::Equalizer,
-        Self::Discord,
+        Self::Graphics,
         Self::Debug,
+        Self::About,
     ];
+
+    pub const GROUPS: [(&'static str, &'static [Self]); 5] = [
+        ("App", &[Self::General, Self::Downloads, Self::Shortcuts]),
+        ("Accounts", &[Self::Account, Self::Discord]),
+        (
+            "Look",
+            &[Self::LiquidGlass, Self::Background, Self::PlayerLyrics],
+        ),
+        ("Listening", &[Self::Playback, Self::Equalizer]),
+        ("More", &[Self::Graphics, Self::Debug, Self::About]),
+    ];
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::General => Icon::Settings,
+            Self::Downloads => Icon::Download,
+            Self::Shortcuts => Icon::Keyboard,
+            Self::Account => Icon::User,
+            Self::Discord => Icon::Users,
+            Self::LiquidGlass => Icon::Sparkles,
+            Self::Background => Icon::Cloud,
+            Self::PlayerLyrics => Icon::Lyrics,
+            Self::Playback => Icon::Play,
+            Self::Equalizer => Icon::Equalizer,
+            Self::Graphics => Icon::Layout,
+            Self::Debug => Icon::Queue,
+            Self::About => Icon::Info,
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::General => "Recommendations, sidebar and how the app behaves.",
+            Self::Downloads => "Songs kept on this computer.",
+            Self::Shortcuts => "What each key does.",
+            Self::Account => "Your Google account and library.",
+            Self::Discord => "Rich Presence and stream privacy.",
+            Self::LiquidGlass => "Refraction, blur, tint and every glass surface.",
+            Self::Background => "What shows behind the glass.",
+            Self::PlayerLyrics => "Now Playing layouts, seek bar and lyrics.",
+            Self::Playback => "Quality, crossfade, sleep timer and autoplay.",
+            Self::Equalizer => "Equalizer, Dolby Atmos and output device.",
+            Self::Graphics => "Frame rate, anti-aliasing and resolution.",
+            Self::Debug => "Live playback, network and renderer events.",
+            Self::About => "Version, project and licenses.",
+        }
+    }
+
+    pub fn keywords(self) -> &'static str {
+        match self {
+            Self::General => "recommendations hidden albums sidebar banner fullscreen",
+            Self::Downloads => "offline folder local files music",
+            Self::Shortcuts => "keyboard keys hotkeys",
+            Self::Account => "google sign in cookies sync library youtube",
+            Self::Discord => "rich presence stream mute connections",
+            Self::LiquidGlass => {
+                "blur lens refraction chromatic tint colors presets rim edge side panel dock header"
+            }
+            Self::Background => "wallpaper image video dim opacity vibrance vignette blur",
+            Self::PlayerLyrics => {
+                "now playing layout vinyl apple music seek bar slider wavy font size glow volume video"
+            }
+            Self::Playback => {
+                "quality crossfade normalization autoplay sleep timer queue repeat shuffle volume"
+            }
+            Self::Equalizer => "bands presets dolby atmos output device speakers headphones sound",
+            Self::Graphics => "fps frame rate antialiasing render resolution performance",
+            Self::Debug => "terminal logs diagnostics",
+            Self::About => "version license github source",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -869,6 +950,11 @@ impl SettingsTab {
             Self::PlayerLyrics => "Player & Lyrics",
             Self::Equalizer => "Equalizer",
             Self::Discord => "Discord",
+            Self::General => "General",
+            Self::Downloads => "Downloads",
+            Self::Shortcuts => "Keyboard shortcuts",
+            Self::Playback => "Playback",
+            Self::About => "About",
         }
     }
 }
@@ -899,6 +985,17 @@ impl Rect {
         }
     }
 
+    pub fn intersection(self, other: Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Self {
+            x,
+            y,
+            w: ((self.x + self.w).min(other.x + other.w) - x).max(0.0),
+            h: ((self.y + self.h).min(other.y + other.h) - y).max(0.0),
+        }
+    }
+
     pub(crate) fn physical(self, scale: f32) -> [f32; 4] {
         [
             self.x * scale,
@@ -921,6 +1018,10 @@ pub fn color(hex: u32, alpha: f32) -> Color {
         }
     };
     [linear(hex >> 16), linear(hex >> 8), linear(hex), alpha]
+}
+
+pub(crate) fn luminance(ink: Color) -> f32 {
+    0.2126 * ink[0] + 0.7152 * ink[1] + 0.0722 * ink[2]
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -995,6 +1096,15 @@ pub enum Icon {
     Dislike = 45,
     Layout = 46,
     Hide = 47,
+    Menu = 48,
+    Comment = 49,
+    Like = 50,
+    Fullscreen = 51,
+    Link = 52,
+    ChevronDown = 53,
+    ChevronUp = 54,
+    Check = 55,
+    Keyboard = 56,
 }
 
 impl Icon {
@@ -1033,6 +1143,7 @@ impl Glass {
 }
 
 pub(crate) enum Element {
+    Clip(Option<Rect>),
     Logo {
         bounds: Rect,
         opacity: f32,
@@ -1127,6 +1238,7 @@ pub struct EdgeBlur {
 pub(crate) struct SceneGlass {
     pub(crate) style: Glass,
     pub(crate) opacity: f32,
+    pub(crate) clip: Option<Rect>,
 }
 
 impl std::ops::Deref for SceneGlass {
@@ -1138,7 +1250,7 @@ impl std::ops::Deref for SceneGlass {
 }
 
 pub const APP_NAME: &str = "Youtube Reflect";
-pub const APP_VERSION: &str = "2.0.0";
+pub const APP_VERSION: &str = "2.0.1";
 
 pub fn app_logo() -> ArtworkPixels {
     ArtworkPixels::decode_with_max(include_bytes!("../assets/yt-reflect.webp"), 96)
@@ -1153,6 +1265,7 @@ pub struct Scene {
     pub(crate) glass: Vec<SceneGlass>,
     pub(crate) elements: Vec<Element>,
     layer: Layer,
+    clip: Option<Rect>,
 }
 
 impl Default for Scene {
@@ -1165,6 +1278,7 @@ impl Default for Scene {
             glass: Vec::new(),
             elements: Vec::new(),
             layer: Layer::Overlay,
+            clip: None,
         }
     }
 }
@@ -1191,6 +1305,37 @@ impl Scene {
         self.glass.clear();
         self.elements.clear();
         self.layer = Layer::Overlay;
+        self.clip = None;
+    }
+
+    fn set_clip(&mut self, clip: Option<Rect>) {
+        self.clip = clip;
+        self.base_elements.push(Element::Clip(clip));
+        self.elements.push(Element::Clip(clip));
+    }
+
+    pub(crate) fn with_clip<T>(&mut self, bounds: Rect, compose: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.clip;
+        self.set_clip(Some(
+            before.map_or(bounds, |outer| outer.intersection(bounds)),
+        ));
+        let result = compose(self);
+        self.set_clip(before);
+        result
+    }
+
+    pub(crate) fn flatten(&mut self) {
+        for glass in self.glass.drain(..) {
+            let mut ink = glass.tint;
+            ink[3] = (ink[3] * glass.opacity).max(0.08);
+            self.base_elements.push(Element::Solid {
+                bounds: glass.bounds,
+                radius: glass.radius,
+                ink,
+            });
+        }
+        self.base_elements.append(&mut self.elements);
+        self.edge_blurs.clear();
     }
 
     pub fn edge_blur(&mut self, bounds: Rect, direction: f32, strength: f32) {
@@ -1274,6 +1419,7 @@ impl Scene {
         self.glass.push(SceneGlass {
             style,
             opacity: 1.0,
+            clip: self.clip,
         });
     }
 
@@ -1292,6 +1438,7 @@ impl Scene {
                 .chain(&mut self.elements[overlay..])
             {
                 match element {
+                    Element::Clip(_) => {}
                     Element::Solid { ink, .. }
                     | Element::Border { ink, .. }
                     | Element::Bar { ink, .. }

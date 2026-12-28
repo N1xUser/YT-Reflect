@@ -101,19 +101,22 @@ fn crossing_arrow(p: vec2<f32>) -> f32 {
 
 fn icon_sdf(id: u32, p: vec2<f32>) -> f32 {
     let st = 0.075;
-    if (id == 1u) {
+    switch id {
+    case 1u: {
         let roof = sd_triangle(p, vec2<f32>(0.0, -0.76), vec2<f32>(0.78, -0.02), vec2<f32>(-0.78, -0.02));
         let body = sd_box(p - vec2<f32>(0.0, 0.30), vec2<f32>(0.54, 0.44), 0.08);
         let door = sd_box(p - vec2<f32>(0.0, 0.48), vec2<f32>(0.18, 0.28), 0.04);
         return max(min(roof, body), -door);
-    } else if (id == 2u) {
+    }
+    case 2u: {
         let dot_c = length(p) - 0.14;
         let r1 = sd_ring(p, 0.38, 0.065);
         let r2 = sd_ring(p, 0.66, 0.065);
         let arc_mask = abs(p.y) - abs(p.x) * 1.15;
         let arcs = max(min(r1, r2), arc_mask);
         return min(dot_c, arcs);
-    } else if (id == 3u) {
+    }
+    case 3u: {
         let top = sd_box(p - vec2<f32>(0.0, -0.58), vec2<f32>(0.42, 0.055), 0.055);
         let mid = sd_box(p - vec2<f32>(0.0, -0.36), vec2<f32>(0.56, 0.055), 0.055);
         let card = sd_box(p - vec2<f32>(0.0, 0.22), vec2<f32>(0.68, 0.48), 0.12);
@@ -122,64 +125,80 @@ fn icon_sdf(id: u32, p: vec2<f32>) -> f32 {
         let note_flag = sd_segment(p, vec2<f32>(0.04, -0.06), vec2<f32>(0.24, 0.04)) - 0.05;
         let note = min(note_head, min(note_stem, note_flag));
         return min(min(top, mid), max(card, -note));
-    } else if (id == 4u) {
+    }
+    case 4u: {
         let b1 = sd_box(p - vec2<f32>(-0.34, -0.34), vec2<f32>(0.26, 0.26), 0.10);
         let b2 = sd_box(p - vec2<f32>(0.34, -0.34), vec2<f32>(0.26, 0.26), 0.10);
         let b3 = sd_box(p - vec2<f32>(-0.34, 0.34), vec2<f32>(0.26, 0.26), 0.10);
         let b4 = sd_box(p - vec2<f32>(0.34, 0.34), vec2<f32>(0.26, 0.26), 0.10);
         return min(min(b1, b2), min(b3, b4));
-    } else if (id == 5u) {
+    }
+    case 5u: {
         let c = sd_ring(p - vec2<f32>(-0.12, -0.12), 0.44, 0.085);
         let h = sd_segment(p, vec2<f32>(0.20, 0.20), vec2<f32>(0.68, 0.68)) - 0.095;
         return min(c, h);
-    } else if (id == 6u) {
+    }
+    case 6u: {
         return sd_triangle(p, vec2<f32>(-0.42, -0.60), vec2<f32>(0.62, 0.0), vec2<f32>(-0.42, 0.60)) - 0.08;
-    } else if (id == 7u) {
+    }
+    case 7u: {
         let l = sd_box(p - vec2<f32>(-0.28, 0.0), vec2<f32>(0.16, 0.58), 0.10);
         let r = sd_box(p - vec2<f32>(0.28, 0.0), vec2<f32>(0.16, 0.58), 0.10);
         return min(l, r);
-    } else if (id == 8u) {
+    }
+    case 8u: {
         let t1 = sd_triangle(p, vec2<f32>(0.02, -0.46), vec2<f32>(0.02, 0.46), vec2<f32>(-0.68, 0.0)) - 0.06;
         let t2 = sd_triangle(p, vec2<f32>(0.68, -0.46), vec2<f32>(0.68, 0.46), vec2<f32>(-0.02, 0.0)) - 0.06;
         return min(t1, t2);
-    } else if (id == 9u) {
+    }
+    case 9u: {
         let t1 = sd_triangle(p, vec2<f32>(-0.68, -0.46), vec2<f32>(0.02, 0.0), vec2<f32>(-0.68, 0.46)) - 0.06;
         let t2 = sd_triangle(p, vec2<f32>(-0.02, -0.46), vec2<f32>(0.68, 0.0), vec2<f32>(-0.02, 0.46)) - 0.06;
         return min(t1, t2);
-    } else if (id == 10u) {
+    }
+    case 10u: {
         let h = sd_heart(p * 0.92);
         return abs(h) - 0.065;
-    } else if (id == 11u) {
+    }
+    case 11u: {
         return sd_heart(p * 0.92);
-    } else if (id == 12u) {
+    }
+    case 12u: {
         return abs(sd_star5(p, 0.72, 0.44)) - 0.065;
-    } else if (id == 13u) {
+    }
+    case 13u: {
         return sd_star5(p, 0.72, 0.44);
-    } else if (id == 14u) {
+    }
+    case 14u: {
         let d1 = length(p - vec2<f32>(-0.48, 0.0)) - 0.13;
         let d2 = length(p) - 0.13;
         let d3 = length(p - vec2<f32>(0.48, 0.0)) - 0.13;
         return min(d1, min(d2, d3));
-    } else if (id == 15u) {
+    }
+    case 15u: {
         let s1 = sd_segment(p, vec2<f32>(0.24, -0.52), vec2<f32>(-0.28, 0.0)) - 0.10;
         let s2 = sd_segment(p, vec2<f32>(-0.28, 0.0), vec2<f32>(0.24, 0.52)) - 0.10;
         return min(s1, s2);
-    } else if (id == 16u) {
+    }
+    case 16u: {
         let s1 = sd_segment(p, vec2<f32>(-0.24, -0.52), vec2<f32>(0.28, 0.0)) - 0.10;
         let s2 = sd_segment(p, vec2<f32>(0.28, 0.0), vec2<f32>(-0.24, 0.52)) - 0.10;
         return min(s1, s2);
-    } else if (id == 17u) {
+    }
+    case 17u: {
         let box_s = abs(sd_box(p - vec2<f32>(0.0, 0.24), vec2<f32>(0.48, 0.44), 0.10)) - st;
         let cut = sd_box(p - vec2<f32>(0.0, -0.22), vec2<f32>(0.28, 0.24), 0.0);
         let stem = sd_segment(p, vec2<f32>(0.0, 0.20), vec2<f32>(0.0, -0.64)) - st;
         let a1 = sd_segment(p, vec2<f32>(0.0, -0.64), vec2<f32>(-0.26, -0.36)) - st;
         let a2 = sd_segment(p, vec2<f32>(0.0, -0.64), vec2<f32>(0.26, -0.36)) - st;
         return min(max(box_s, -cut), min(stem, min(a1, a2)));
-    } else if (id == 18u) {
+    }
+    case 18u: {
         let dot_top = length(p - vec2<f32>(0.0, -0.46)) - 0.11;
         let stem = sd_box(p - vec2<f32>(0.0, 0.16), vec2<f32>(0.09, 0.36), 0.06);
         return min(dot_top, stem);
-    } else if (id == 19u || id == 20u || id == 21u) {
+    }
+    case 19u, 20u, 21u: {
         let spk = sd_box(p - vec2<f32>(-0.48, 0.0), vec2<f32>(0.18, 0.22), 0.05);
         let cone = sd_triangle(p, vec2<f32>(-0.42, 0.0), vec2<f32>(0.02, -0.48), vec2<f32>(0.02, 0.48)) - 0.04;
         var d = min(spk, cone);
@@ -196,133 +215,218 @@ fn icon_sdf(id: u32, p: vec2<f32>) -> f32 {
             }
         }
         return d;
-    } else if (id == 22u) {
+    }
+    case 22u: {
         let bubble = abs(sd_box(p - vec2<f32>(0.0, -0.08), vec2<f32>(0.60, 0.48), 0.18)) - st;
         let tail = sd_segment(p, vec2<f32>(-0.24, 0.40), vec2<f32>(-0.44, 0.66)) - st;
         let q1 = length(p - vec2<f32>(-0.18, -0.10)) - 0.11;
         let q2 = length(p - vec2<f32>(0.18, -0.10)) - 0.11;
         return min(min(bubble, tail), min(q1, q2));
-    } else if (id == 23u) {
+    }
+    case 23u: {
         let l1 = sd_box(p - vec2<f32>(0.0, -0.44), vec2<f32>(0.62, 0.075), 0.075);
         let l2 = sd_box(p - vec2<f32>(0.0, 0.0), vec2<f32>(0.62, 0.075), 0.075);
         let l3 = sd_box(p - vec2<f32>(-0.12, 0.44), vec2<f32>(0.50, 0.075), 0.075);
         return min(l1, min(l2, l3));
-    } else if (id == 24u) {
+    }
+    case 24u: {
         let r1 = max(sd_ring(p - vec2<f32>(0.0, 0.06), 0.58, 0.065), p.y - 0.34);
         let r2 = max(sd_ring(p - vec2<f32>(0.0, 0.06), 0.34, 0.065), p.y - 0.24);
         let tri = sd_triangle(p, vec2<f32>(0.0, 0.14), vec2<f32>(0.34, 0.64), vec2<f32>(-0.34, 0.64)) - 0.03;
         return min(min(r1, r2), tri);
-    } else if (id == 25u) {
+    }
+    case 25u: {
         let ring = sd_ring(p, 0.62, 0.075);
         let h1 = sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.0, -0.36)) - 0.07;
         let h2 = sd_segment(p, vec2<f32>(0.0, 0.0), vec2<f32>(0.28, 0.18)) - 0.07;
         return min(ring, min(h1, h2));
-    } else if (id == 26u || id == 27u) {
+    }
+    case 26u, 27u: {
         let loop_d = min(half_loop(p), half_loop(-p));
         let one = min(
             sd_segment(p, vec2<f32>(0.04, -0.17), vec2<f32>(0.04, 0.19)),
             sd_segment(p, vec2<f32>(0.04, -0.17), vec2<f32>(-0.09, -0.08))
         ) - 0.06;
         return min(loop_d, select(1.0, one, id == 27u));
-    } else if (id == 28u) {
+    }
+    case 28u: {
         let b1 = sd_box(p - vec2<f32>(-0.46, 0.14), vec2<f32>(0.11, 0.48), 0.08);
         let b2 = sd_box(p - vec2<f32>(0.0, -0.06), vec2<f32>(0.11, 0.66), 0.08);
         let b3 = sd_box(p - vec2<f32>(0.46, 0.22), vec2<f32>(0.11, 0.40), 0.08);
         return min(b1, min(b2, b3));
-    } else if (id == 29u) {
+    }
+    case 29u: {
         let head = length(p - vec2<f32>(-0.22, 0.40)) - 0.22;
         let stem = sd_segment(p, vec2<f32>(-0.04, 0.38), vec2<f32>(-0.04, -0.54)) - 0.08;
         let flag = sd_segment(p, vec2<f32>(-0.04, -0.54), vec2<f32>(0.42, -0.32)) - 0.09;
         return min(head, min(stem, flag));
-    } else if (id == 30u) {
+    }
+    case 30u: {
         let s1 = sd_segment(p, vec2<f32>(-0.46, -0.46), vec2<f32>(0.46, 0.46)) - 0.09;
         let s2 = sd_segment(p, vec2<f32>(0.46, -0.46), vec2<f32>(-0.46, 0.46)) - 0.09;
         return min(s1, s2);
-    } else if (id == 31u) {
+    }
+    case 31u: {
         let body = sd_box(p - vec2<f32>(0.0, 0.12), vec2<f32>(0.68, 0.46), 0.12);
         let tab = sd_box(p - vec2<f32>(-0.26, -0.34), vec2<f32>(0.34, 0.16), 0.08);
         return min(body, tab);
-    } else if (id == 32u) {
+    }
+    case 32u: {
         let h = sd_box(p, vec2<f32>(0.54, 0.09), 0.07);
         let v = sd_box(p, vec2<f32>(0.09, 0.54), 0.07);
         return min(h, v);
-    } else if (id == 33u) {
+    }
+    case 33u: {
         let frame = abs(sd_box(p, vec2<f32>(0.68, 0.54), 0.14)) - 0.065;
         let div = sd_box(p - vec2<f32>(-0.22, 0.0), vec2<f32>(0.055, 0.50), 0.03);
         return min(frame, div);
-    } else if (id == 34u) {
+    }
+    case 34u: {
         let down = crossing_arrow(p);
         let up = crossing_arrow(vec2<f32>(p.x, -p.y));
         return min(down, max(up, 0.10 - down));
-    } else if (id == 35u) {
+    }
+    case 35u: {
         let cap = sd_box(p - vec2<f32>(0.0, -0.20), vec2<f32>(0.24, 0.38), 0.24);
         let arc = max(sd_ring(p - vec2<f32>(0.0, -0.04), 0.44, 0.065), -p.y);
         let stem = sd_segment(p, vec2<f32>(0.0, 0.40), vec2<f32>(0.0, 0.70)) - 0.065;
         let base = sd_segment(p, vec2<f32>(-0.26, 0.70), vec2<f32>(0.26, 0.70)) - 0.065;
         return min(min(cap, arc), min(stem, base));
-    } else if (id == 36u) {
+    }
+    case 36u: {
         let ring = max(sd_ring(p, 0.52, 0.08), -(p.x - p.y * 0.3));
         let ring2 = max(sd_ring(p, 0.52, 0.08), (p.x - 0.12));
         let tip = sd_triangle(p, vec2<f32>(0.28, -0.74), vec2<f32>(0.64, -0.38), vec2<f32>(0.18, -0.34));
         return min(min(ring, ring2), tip);
-    } else if (id == 37u) {
+    }
+    case 37u: {
         let h1 = length(p - vec2<f32>(-0.22, -0.26)) - 0.22;
         let b1 = sd_box(p - vec2<f32>(-0.22, 0.34), vec2<f32>(0.34, 0.24), 0.18);
         let h2 = length(p - vec2<f32>(0.32, -0.20)) - 0.17;
         let b2 = sd_box(p - vec2<f32>(0.34, 0.34), vec2<f32>(0.26, 0.20), 0.14);
         return min(min(h1, b1), min(h2, b2));
-    } else if (id == 38u) {
+    }
+    case 38u: {
         let outer = sd_ring(p, 0.46, 0.14);
         let hole = length(p) - 0.22;
         let c1 = sd_box(p, vec2<f32>(0.14, 0.72), 0.06);
         let c2 = sd_box(p, vec2<f32>(0.72, 0.14), 0.06);
         return max(min(outer, min(c1, c2)), -hole);
-    } else if (id == 39u) {
+    }
+    case 39u: {
         let ring = sd_ring(p, 0.68, 0.07);
         let stem = sd_segment(p, vec2<f32>(0.0, -0.36), vec2<f32>(0.0, 0.30)) - 0.075;
         let l1 = sd_segment(p, vec2<f32>(0.0, 0.34), vec2<f32>(-0.26, 0.08)) - 0.075;
         let l2 = sd_segment(p, vec2<f32>(0.0, 0.34), vec2<f32>(0.26, 0.08)) - 0.075;
         return min(ring, min(stem, min(l1, l2)));
-    } else if (id == 40u) {
+    }
+    case 40u: {
         let h = sd_box(p, vec2<f32>(0.58, 0.08), 0.08);
         let v = sd_box(p, vec2<f32>(0.08, 0.58), 0.08);
         let c = length(p) - 0.24;
         return min(c, min(h, v));
-    } else if (id == 41u) {
+    }
+    case 41u: {
         let b = sd_box(p - vec2<f32>(0.0, 0.18), vec2<f32>(0.58, 0.28), 0.24);
         let c1 = length(p - vec2<f32>(-0.18, -0.06)) - 0.30;
         let c2 = length(p - vec2<f32>(0.22, 0.0)) - 0.24;
         return min(b, min(c1, c2));
-    } else if (id == 42u) {
+    }
+    case 42u: {
         let lid = sd_box(p - vec2<f32>(0.0, -0.48), vec2<f32>(0.58, 0.07), 0.04);
         let body = abs(sd_box(p - vec2<f32>(0.0, 0.14), vec2<f32>(0.44, 0.48), 0.08)) - 0.07;
         return min(lid, body);
-    } else if (id == 43u) {
+    }
+    case 43u: {
         let box_s = abs(sd_box(p, vec2<f32>(0.62, 0.52), 0.12)) - 0.07;
         let bar = sd_box(p - vec2<f32>(0.24, 0.0), vec2<f32>(0.055, 0.46), 0.03);
         return min(box_s, bar);
-    } else if (id == 44u) {
+    }
+    case 44u: {
         let head = length(p - vec2<f32>(0.0, -0.26)) - 0.26;
         let body = sd_box(p - vec2<f32>(0.0, 0.38), vec2<f32>(0.44, 0.26), 0.20);
         return min(head, body);
-    } else if (id == 45u) {
+    }
+    case 45u: {
         let cuff = sd_box(p - vec2<f32>(-0.60, -0.22), vec2<f32>(0.13, 0.40), 0.06);
         let hand = sd_box(p - vec2<f32>(0.18, -0.22), vec2<f32>(0.52, 0.40), 0.16);
         let thumb = sd_segment(p, vec2<f32>(0.0, 0.10), vec2<f32>(0.16, 0.60)) - 0.17;
         return min(cuff, min(hand, thumb));
-    } else if (id == 46u) {
+    }
+    case 46u: {
         let frame = abs(sd_box(p, vec2<f32>(0.70, 0.54), 0.16)) - 0.065;
         let art = sd_box(p - vec2<f32>(-0.28, 0.0), vec2<f32>(0.22, 0.24), 0.06);
         let line1 = sd_box(p - vec2<f32>(0.30, -0.12), vec2<f32>(0.20, 0.055), 0.04);
         let line2 = sd_box(p - vec2<f32>(0.24, 0.12), vec2<f32>(0.14, 0.055), 0.04);
         return min(min(frame, art), min(line1, line2));
-    } else if (id == 47u) {
+    }
+    case 47u: {
         let lens = max(length(p - vec2<f32>(0.0, 0.52)) - 0.92, length(p + vec2<f32>(0.0, 0.52)) - 0.92);
         let eye = min(abs(lens) - 0.065, length(p) - 0.19);
         let gap = sd_segment(p, vec2<f32>(-0.58, -0.62), vec2<f32>(0.58, 0.62));
         return min(max(eye, 0.15 - gap), gap - 0.065);
     }
-    return 1.0;
+    case 48u: {
+        let l1 = sd_segment(p, vec2<f32>(-0.60, -0.42), vec2<f32>(0.60, -0.42));
+        let l2 = sd_segment(p, vec2<f32>(-0.60, 0.0), vec2<f32>(0.60, 0.0));
+        let l3 = sd_segment(p, vec2<f32>(-0.60, 0.42), vec2<f32>(0.60, 0.42));
+        return min(l1, min(l2, l3)) - 0.08;
+    }
+    case 49u: {
+        let bubble = sd_box(p - vec2<f32>(0.0, -0.10), vec2<f32>(0.72, 0.52), 0.22);
+        let tail = sd_triangle(p, vec2<f32>(-0.44, 0.34), vec2<f32>(0.02, 0.34), vec2<f32>(-0.44, 0.78));
+        let q = vec2<f32>(abs(p.x), p.y + 0.10);
+        let dots = min(length(q) - 0.10, length(q - vec2<f32>(0.34, 0.0)) - 0.10);
+        return max(min(bubble, tail), -dots);
+    }
+    case 50u: {
+        let q = vec2<f32>(p.x, -p.y);
+        let cuff = sd_box(q - vec2<f32>(-0.60, -0.22), vec2<f32>(0.13, 0.40), 0.06);
+        let hand = sd_box(q - vec2<f32>(0.18, -0.22), vec2<f32>(0.52, 0.40), 0.16);
+        let thumb = sd_segment(q, vec2<f32>(0.0, 0.10), vec2<f32>(0.16, 0.60)) - 0.17;
+        return min(cuff, min(hand, thumb));
+    }
+    case 51u: {
+        let q = abs(p);
+        let diagonal = sd_segment(q, vec2<f32>(0.24, 0.24), vec2<f32>(0.60, 0.60));
+        let a = sd_segment(q, vec2<f32>(0.60, 0.60), vec2<f32>(0.60, 0.26));
+        let b = sd_segment(q, vec2<f32>(0.60, 0.60), vec2<f32>(0.26, 0.60));
+        return min(diagonal, min(a, b)) - 0.08;
+    }
+    case 52u: {
+        let q = vec2<f32>(p.x + p.y, p.y - p.x) * 0.7071;
+        let half_link = vec2<f32>(abs(q.x) - 0.38, q.y);
+        let ring = abs(sd_box(half_link, vec2<f32>(0.32, 0.24), 0.24)) - st;
+        let gap = abs(q.x) - 0.12;
+        let bridge = sd_segment(q, vec2<f32>(-0.26, 0.0), vec2<f32>(0.26, 0.0)) - st;
+        return min(max(ring, -gap), bridge);
+    }
+    case 53u: {
+        let s1 = sd_segment(p, vec2<f32>(-0.52, -0.24), vec2<f32>(0.0, 0.28));
+        let s2 = sd_segment(p, vec2<f32>(0.0, 0.28), vec2<f32>(0.52, -0.24));
+        return min(s1, s2) - 0.10;
+    }
+    case 54u: {
+        let s1 = sd_segment(p, vec2<f32>(-0.52, 0.24), vec2<f32>(0.0, -0.28));
+        let s2 = sd_segment(p, vec2<f32>(0.0, -0.28), vec2<f32>(0.52, 0.24));
+        return min(s1, s2) - 0.10;
+    }
+    case 55u: {
+        let s1 = sd_segment(p, vec2<f32>(-0.54, 0.02), vec2<f32>(-0.16, 0.42));
+        let s2 = sd_segment(p, vec2<f32>(-0.16, 0.42), vec2<f32>(0.56, -0.40));
+        return min(s1, s2) - 0.10;
+    }
+    case 56u: {
+        let frame = abs(sd_box(p, vec2<f32>(0.74, 0.46), 0.14)) - 0.065;
+        let q = vec2<f32>(abs(p.x), p.y + 0.14);
+        let keys = min(length(q) - 0.075, length(q - vec2<f32>(0.34, 0.0)) - 0.075);
+        let bar = sd_segment(p, vec2<f32>(-0.26, 0.20), vec2<f32>(0.26, 0.20)) - 0.065;
+        return min(frame, min(keys, bar));
+    }
+    default: {
+        return 1.0;
+    }
+    }
 }
 
 // Positive amounts dissolve the right side of a picture, negative ones the bottom.
@@ -343,9 +447,10 @@ fn rectangle(
     @location(1) color: vec4<f32>,
     @location(2) uv: vec4<f32>,
     @location(3) style: vec4<f32>,
-    @location(4) uv_clip: vec4<f32>
+    @location(4) uv_clip: vec4<f32>,
+    @location(5) clip: vec4<f32>
 ) -> Vertex {
-    let k = array(
+    var k = array(
         vec2<f32>(0.0, 0.0),
         vec2<f32>(1.0, 0.0),
         vec2<f32>(0.0, 1.0),
@@ -357,8 +462,14 @@ fn rectangle(
     if (u32(round(style.y)) == 7u) {
         part = mix(uv_clip.xy, uv_clip.zw, k);
     }
-    let local = part * bounds.zw;
-    let px = local + bounds.xy;
+    var local = part * bounds.zw;
+    var px = local + bounds.xy;
+    let inside = clamp(px, clip.xy, clip.zw);
+    if (any(inside != px)) {
+        px = inside;
+        local = px - bounds.xy;
+        k = local / max(bounds.zw, vec2<f32>(0.0001));
+    }
     let ndc = px / screen.xy * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
     var at = k;
     if (u32(round(style.y)) == 2u && style.z != 0.0) {

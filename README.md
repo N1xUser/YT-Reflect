@@ -1,7 +1,7 @@
 <div align="center">
   <img src="crates/yt-reflect-ui/assets/yt-reflect.webp" alt="Youtube Reflect Logo" width="88" height="88" />
   <h1>Youtube Reflect</h1>
-  <p><strong>Version 2.0.0</strong> — A fast, native desktop YouTube Music player with a Liquid Glass interface, synced lyrics, Dolby Atmos spatial audio (JOCForge), audio normalization, Discord Rich Presence, and built-in 10-band equalizer.</p>
+  <p><strong>Version 2.0.1</strong> — A fast, native desktop YouTube Music player with a Liquid Glass interface, synced lyrics, Dolby Atmos spatial audio (JOCForge), audio normalization, Discord Rich Presence, and built-in 10-band equalizer.</p>
   <p>Built from the ground up in Rust for Windows and Linux — no Electron, no browser overhead.</p>
 </div>
 
@@ -23,7 +23,9 @@ Instead of wrapping a web page in a heavy browser, Youtube Reflect renders its e
 - **Steady Streaming**: Songs are buffered whole and the next one is prepared ahead of time. When a stream expires, its address is renewed in the same format and at the same byte, without changing quality or volume.
 - **Downloads**: Download songs, albums, and playlists from their menu or page. They appear in **Downloaded** and play from the disk.
 - **Your Queue, Your Rules**: Shuffle, repeat, autoplay of similar songs, a sleep timer, and a queue that is restored the next time you open the app.
-- **Recommendations You Control**: Like or dislike songs, remove songs from your own playlists, choose **Do not recommend this** on any card, or hide all recommended albums in **Settings > Player & Lyrics**.
+- **Comments and Related Music**: Read, sort, like, answer and write YouTube comments beside the song, and open the songs, artists, albums and playlists related to it. Writing and liking need a Google sign-in.
+- **Sleep Timer and Lyrics Timing**: Stop the music after 5 to 90 minutes or at the end of the song, and move lyrics earlier or later when they are out of step.
+- **Recommendations You Control**: Like or dislike songs, remove songs from your own playlists, choose **Do not recommend this** on any card, or hide all recommended albums in **Settings > General**.
 - **Customizable Liquid Glass Look**: Fine-tune blur radius, refraction, vibrancy, tint opacity, rim thickness, frost grain, and background modes in real time with a live preview.
 - **Built-In Sound Shaping**: Adjust a 10-band equalizer with instant presets (`Flat`, `Bass`, `Vocal`, `Treble`), enable real-time **Audio Normalization (-14 LUFS)** with BS.1770 K-weighted loudness metering and soft true-peak limiting, or switch to the **Dolby Atmos Spatial Audio** engine powered by **JOCForge** (`jocforge-domain`) with 7 authentic Dolby Atmos profiles (`Dynamic`, `Music (Balanced)`, `Music (Warm)`, `Music (Detailed)`, `Movie`, `Game`, `Voice`) that automatically take over from the manual 10-band EQ when active. Includes a **perceptual logarithmic volume curve** (-40 dB taper), dedicated audio output device selection, gapless playback or crossfade, and streaming quality controls.
 - **Discord Integration**: Toggle native **Discord Rich Presence** (`Listening` status with track title, artist, album artwork, live timestamps, and YouTube Music link) directly from **Settings > Discord**, and enable **Disable music during Discord streams** to automatically mute music when a Discord screen share or Go Live stream is detected (plus output device routing for private listening while streaming).
@@ -209,7 +211,9 @@ Personalize every visual and audio detail from the Settings panel, complete with
 | `R` | Change the repeat mode |
 | `F` / `D` | Like or dislike the current song |
 | `N` | Toggle full-screen Now Playing view |
-| `Q` / `L` / `E` | Toggle Queue, Synced Lyrics, or Equalizer drawer |
+| `Q` / `L` / `C` / `E` | Toggle the Queue, Synced Lyrics, Comments, or Equalizer panel |
+| `T` | Next sleep timer choice |
+| `F11` | Full screen |
 | `Ctrl+O` / `Ctrl+Shift+O` | Open local audio files or scan a local folder (drag-and-drop also supported) |
 | `Right-click` | Open floating context menu on any track row or card |
 | `Escape` | Close active drawer, exit Now Playing, or navigate back |
@@ -276,7 +280,8 @@ The Cargo workspace is organized into four crates with clear ownership boundarie
 - `yt-reflect-desktop --ephemeral` starts with an in-memory profile without reading or writing `settings.json`.
 - `yt-reflect-desktop --collapsed` starts with the left sidebar collapsed into icon-rail mode.
 - `yt-reflect-desktop --route home|radio|library|explore|search|nowplaying|settings` opens a specific route on startup.
-- `yt-reflect-desktop --settings-tab account|glass|graphics|background|player|equalizer|discord|debug` selects a specific Settings sub-tab on startup.
+- `yt-reflect-desktop --settings-tab general|downloads|shortcuts|account|discord|glass|background|player|playback|equalizer|graphics|debug|about` selects a specific Settings sub-tab on startup.
+- `yt-reflect-desktop --panel queue|lyrics|comments|related|equalizer` opens a side panel on startup.
 - `yt-reflect-desktop --search "QUERY"` opens the Search tab and runs a live search on startup.
 - `yt-reflect-desktop --play VIDEO_ID` resolves and streams a YouTube track immediately on startup.
 - `yt-reflect-desktop [FILES...]` adds local audio files and starts playback in Now Playing.

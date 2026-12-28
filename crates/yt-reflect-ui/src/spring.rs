@@ -95,7 +95,7 @@ pub struct UiAnimState {
 impl Default for UiAnimState {
     fn default() -> Self {
         Self {
-            sidebar_w: Spring::bouncy(220.0),
+            sidebar_w: Spring::bouncy(crate::ui::SIDEBAR_W),
             route_pop: Spring::bouncy(1.0),
             context_pop: Spring::bouncy(1.0),
             drawer_open: Spring::new(0.0, 290.0, 17.5),
@@ -121,8 +121,11 @@ impl Default for UiAnimState {
 
 impl UiAnimState {
     pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
-        self.sidebar_w
-            .set_target(if collapsed { 66.0 } else { 220.0 });
+        self.sidebar_w.set_target(if collapsed {
+            crate::ui::SIDEBAR_RAIL_W
+        } else {
+            crate::ui::SIDEBAR_W
+        });
     }
 
     pub fn set_drawer_open(&mut self, open: bool) {
@@ -241,7 +244,8 @@ impl UiAnimState {
         } else if self.splash_elapsed <= hold_end {
             1.0
         } else {
-            let t = ((self.splash_elapsed - hold_end) / (SPLASH_DURATION - hold_end)).clamp(0.0, 1.0);
+            let t =
+                ((self.splash_elapsed - hold_end) / (SPLASH_DURATION - hold_end)).clamp(0.0, 1.0);
             let ease = t * t * (3.0 - 2.0 * t);
             1.0 + 0.08 * ease
         }

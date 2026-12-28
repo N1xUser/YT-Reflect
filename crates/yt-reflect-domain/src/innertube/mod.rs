@@ -1,4 +1,5 @@
 mod auth;
+mod comments;
 mod lyrics_client;
 mod parser;
 

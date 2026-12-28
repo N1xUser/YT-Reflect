@@ -7,6 +7,7 @@ struct Uniforms {
     lighting: vec4<f32>,
     extra: vec4<f32>,
     highlight_rgb: vec4<f32>,
+    legibility: vec4<f32>,
 }
 
 struct VertexOut {
@@ -113,6 +114,20 @@ fn bevel_width() -> f32 {
     return clamp(u.optics.x, 0.5, max(0.5, half_short_side * 0.85));
 }
 
+// Holds bright backdrops down so white text on top keeps its contrast.
+fn legible(c: vec3<f32>, weight: f32) -> vec3<f32> {
+    let cap = u.legibility.x;
+    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let knee = cap * 0.3;
+    if (cap <= 0.0 || lum <= knee) {
+        return c;
+    }
+    // Bright areas bend towards the limit instead of being cut flat at it.
+    let room = cap - knee;
+    let held = knee + room * (1.0 - exp((knee - lum) / room));
+    return c * mix(1.0, held / lum, weight);
+}
+
 fn lens_color(position: vec2<f32>, p: vec2<f32>, d: f32, normal: vec2<f32>) -> vec3<f32> {
     let bevel = bevel_width();
     let t = clamp(-d / bevel, 0.0, 1.0);
@@ -126,7 +141,9 @@ fn lens_color(position: vec2<f32>, p: vec2<f32>, d: f32, normal: vec2<f32>) -> v
     let shift = refract_edge + refract_mag;
 
     let spread = clamp(u.optics.w * (0.35 + 0.65 * slope), 0.0, 0.28);
-    let blur_mix = clamp(u.extra.x * (0.30 + 0.70 * t), 0.0, 1.0);
+    // The rim bends a sharp picture. The middle, where text and icons sit, stays calm.
+    let calm = u.legibility.y * smoothstep(0.15, 0.70, t);
+    let blur_mix = max(clamp(u.extra.x * (0.30 + 0.70 * t), 0.0, 1.0), calm);
 
     let cr = rgb_optical(center + shift * (1.0 + spread), blur_mix).r;
     let cg = rgb_optical(center + shift, blur_mix).g;
@@ -192,7 +209,8 @@ fn glass(v: VertexOut) -> @location(0) vec4<f32> {
     let saturated = max(mix(vec3<f32>(lum), c, u.optics.z), vec3<f32>(0.0));
     let grain = fract(52.9829189 * fract(dot(floor(v.position.xy), vec2<f32>(0.06711056, 0.00583715))));
     let dither = (grain - 0.5) * (1.0 + u.extra.z * 2.5) / 255.0;
-    let linear = mix(saturated, u.tint.rgb, u.tint.a) + highlight + vec3<f32>(dither);
+    let body = legible(mix(saturated, u.tint.rgb, u.tint.a), 0.70 + 0.30 * smoothstep(0.0, 0.45, t));
+    let linear = body + highlight + vec3<f32>(dither);
     let alpha = coverage * u.highlight_rgb.a;
     return vec4<f32>(clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
 }
@@ -245,7 +263,7 @@ fn edge_blur(v: VertexOut) -> @location(0) vec4<f32> {
     let soft = textureSampleLevel(scene, bilinear, uv, 0.0).rgb;
     let lum = dot(soft, vec3<f32>(0.2126, 0.7152, 0.0722));
     let saturated = max(mix(vec3<f32>(lum), soft, u.optics.z), vec3<f32>(0.0));
-    var tinted = mix(saturated, u.tint.rgb, u.tint.a);
+    var tinted = legible(mix(saturated, u.tint.rgb, u.tint.a), 1.0);
     if (abs(u.extra.w) <= 0.5) {
         let centered = (uv - vec2<f32>(0.5)) * vec2<f32>(1.15, 1.05);
         let vig = smoothstep(0.32, 0.92, length(centered));

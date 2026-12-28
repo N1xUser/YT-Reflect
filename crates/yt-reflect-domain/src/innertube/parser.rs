@@ -1648,16 +1648,20 @@ pub(crate) fn parse_next_queue(root: &Value) -> (NextQueuePage, Option<AutomixTa
         .pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")
         .and_then(Value::as_array);
     let first_tab = tabs.and_then(|t| t.first());
-    let lyrics_browse_id = tabs
-        .and_then(|t| t.get(1))
-        .and_then(|t| t.pointer("/tabRenderer/endpoint/browseEndpoint/browseId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let related_browse_id = tabs
-        .and_then(|t| t.get(2))
-        .and_then(|t| t.pointer("/tabRenderer/endpoint/browseEndpoint/browseId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    let tab_page = |page_type: &str, position: usize| {
+        let endpoint = |tab: &Value| tab.pointer("/tabRenderer/endpoint/browseEndpoint").cloned();
+        let typed = tabs.into_iter().flatten().filter_map(endpoint).find(|endpoint| {
+            endpoint
+                .pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                .and_then(Value::as_str)
+                == Some(page_type)
+        });
+        typed
+            .or_else(|| tabs.and_then(|t| t.get(position)).and_then(endpoint))
+            .and_then(|endpoint| endpoint.get("browseId")?.as_str().map(str::to_owned))
+    };
+    let lyrics_browse_id = tab_page("MUSIC_PAGE_TYPE_TRACK_LYRICS", 1);
+    let related_browse_id = tab_page("MUSIC_PAGE_TYPE_TRACK_RELATED", 2);
 
     let title = first_tab.and_then(|t| {
         runs_text(t.pointer(
@@ -2286,5 +2290,33 @@ pub(crate) fn parse_artist_items_page(root: &Value) -> ArtistItemsPage {
         title: header_title,
         items: Vec::new(),
         continuation: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_tabs_are_found_by_page_type() {
+        let tab = |id: &str, kind: &str| {
+            serde_json::json!({"tabRenderer": {"endpoint": {"browseEndpoint": {
+                "browseId": id,
+                "browseEndpointContextSupportedConfigs": {
+                    "browseEndpointContextMusicConfig": {"pageType": kind}
+                }
+            }}}})
+        };
+        let root = serde_json::json!({"contents": {"singleColumnMusicWatchNextResultsRenderer": {
+            "tabbedRenderer": {"watchNextTabbedResultsRenderer": {"tabs": [
+                {"tabRenderer": {"title": "Up next"}},
+                tab("MPLY1", "MUSIC_PAGE_TYPE_TRACK_LYRICS"),
+                {"tabRenderer": {"title": "Comments"}},
+                tab("MPTR1", "MUSIC_PAGE_TYPE_TRACK_RELATED"),
+            ]}}
+        }}});
+        let (page, _) = parse_next_queue(&root);
+        assert_eq!(page.lyrics_browse_id.as_deref(), Some("MPLY1"));
+        assert_eq!(page.related_browse_id.as_deref(), Some("MPTR1"));
     }
 }

@@ -5739,7 +5739,7 @@ dependencies = [
 
 [[package]]
 name = "yt-reflect-audio"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "cpal",
  "jocforge-domain",
@@ -5752,7 +5752,7 @@ dependencies = [
 
 [[package]]
 name = "yt-reflect-desktop"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "discord-presence",
@@ -5776,7 +5776,7 @@ dependencies = [
 
 [[package]]
 name = "yt-reflect-domain"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "reqwest",
  "serde",
@@ -5786,7 +5786,7 @@ dependencies = [
 
 [[package]]
 name = "yt-reflect-ui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bytemuck",
  "fontdue",

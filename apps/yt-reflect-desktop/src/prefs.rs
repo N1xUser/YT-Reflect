@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -90,6 +91,7 @@ pub struct Preferences {
     pub hide_recommended_albums: bool,
     pub downloads: Vec<DownloadedTrack>,
     pub session: Vec<SavedTrack>,
+    pub lyrics_offsets: HashMap<String, i32>,
     pub session_index: usize,
 }
 
@@ -133,6 +135,7 @@ impl Default for Preferences {
             hide_recommended_albums: false,
             downloads: Vec::new(),
             session: Vec::new(),
+            lyrics_offsets: HashMap::new(),
             session_index: 0,
         }
     }

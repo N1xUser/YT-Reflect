@@ -358,6 +358,116 @@ pub fn measure() {
         s.background_config.blur = 0.4;
         cases.push((format!("Wallpaper-{scale}"), s));
     }
+    let comment = |id: &str, depth, text: &str| UiComment {
+        id: id.into(),
+        author: format!("@listener{id}"),
+        published: "2 years ago".into(),
+        text: text.into(),
+        likes: "1.2K".into(),
+        depth,
+        ..Default::default()
+    };
+    let comments = UiComments {
+        status: PanelStatus::Ready,
+        count: "2,464 Comments".into(),
+        can_sort: true,
+        items: vec![
+            UiComment {
+                replies: "12".into(),
+                replies_state: RepliesState::Open,
+                hearted: true,
+                ..comment("1", 0, "The bridge still gives me chills every single time I hear it.")
+            },
+            UiComment {
+                by_creator: true,
+                liked: true,
+                ..comment("2", 1, "Thank you for listening all these years.")
+            },
+            UiComment {
+                more_replies_of: Some("1".into()),
+                ..comment("3", 1, "Same here!")
+            },
+            UiComment {
+                replies: "3".into(),
+                replies_state: RepliesState::Closed,
+                ..comment("4", 0, &"A long comment that needs quite a few lines to be read in full. ".repeat(9))
+            },
+            comment("5", 0, "Who is here tonight?"),
+        ],
+        has_more: true,
+        ..Default::default()
+    };
+    let related = UiRelated {
+        status: PanelStatus::Ready,
+        tracks: tracks[..5].to_vec(),
+        cards: cards[..6].to_vec(),
+    };
+    let playlists: Vec<_> = tracks[..14]
+        .iter()
+        .map(|t| UiPlaylistRef {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            image: t.image,
+            ..Default::default()
+        })
+        .collect();
+    let mut full = base.clone();
+    full.comments = Some(&comments);
+    full.related = Some(&related);
+    full.playlists = &playlists;
+    full.queue_index = Some(0);
+    full.has_custom_background = false;
+    for tab in [
+        DrawerTab::Queue,
+        DrawerTab::Lyrics,
+        DrawerTab::Comments,
+        DrawerTab::Related,
+        DrawerTab::Equalizer,
+    ] {
+        for (place, route, mode) in [
+            ("Home", Route::Tab(NavTab::Home), NowPlayingMode::Song),
+            ("Playing", Route::NowPlaying, NowPlayingMode::Song),
+            ("Cinema", Route::NowPlaying, NowPlayingMode::Lyrics),
+        ] {
+            let mut s = full.clone();
+            s.route = route;
+            s.playback.mode = mode;
+            s.drawer = tab;
+            s.drawer_visible = tab;
+            s.anim.drawer_open.snap(1.0);
+            s.account.signed_in = place == "Playing";
+            s.eq.preset_labels = vec!["Flat".into(), "Bass".into(), "Vocal".into()];
+            cases.push((format!("Panel-{place}-{tab:?}"), s));
+        }
+    }
+    for page in [MenuPage::Main, MenuPage::Sleep, MenuPage::Lyrics] {
+        let mut s = full.clone();
+        s.context_menu = Some(UiContextMenu {
+            track_id: "1".into(),
+            x: 320.0,
+            y: 700.0,
+            playing: true,
+            page,
+            artist_id: Some("a".into()),
+            album_id: Some("b".into()),
+            ..Default::default()
+        });
+        s.lyrics_source = "LRCLIB".into();
+        s.sleep = SleepChoice::Minutes(30);
+        s.sleep_label = Some("29m".into());
+        cases.push((format!("Menu-{page:?}"), s));
+    }
+    for (name, tab, scroll) in [
+        ("Glass", SettingsTab::LiquidGlass, 260.0),
+        ("Toggles", SettingsTab::LiquidGlass, 1100.0),
+        ("Player", SettingsTab::PlayerLyrics, 420.0),
+    ] {
+        let mut s = full.clone();
+        s.route = Route::Settings;
+        s.settings_tab = tab;
+        s.scroll_y = scroll;
+        cases.push((format!("Settings-scrolled-{name}"), s));
+    }
     let songs = Route::LibrarySection(LikedSongs);
     for (name, route, layout) in [
         ("Home", Route::Tab(NavTab::Home), PlayerLayout::Squared),

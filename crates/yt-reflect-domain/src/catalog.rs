@@ -423,3 +423,33 @@ pub struct ArtistItemsPage {
     pub items: Vec<CatalogItem>,
     pub continuation: Option<String>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Comment {
+    pub id: String,
+    pub author: String,
+    pub avatar_url: String,
+    pub published: String,
+    pub text: String,
+    pub likes: String,
+    pub likes_when_liked: String,
+    pub replies: String,
+    pub by_creator: bool,
+    pub hearted: bool,
+    pub liked: bool,
+    pub depth: u8,
+    pub replies_token: Option<String>,
+    pub reply_params: Option<String>,
+    pub like_action: Option<String>,
+    pub unlike_action: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentsPage {
+    pub count: Option<String>,
+    pub comments: Vec<Comment>,
+    pub continuation: Option<String>,
+    pub top_token: Option<String>,
+    pub newest_token: Option<String>,
+    pub create_params: Option<String>,
+}

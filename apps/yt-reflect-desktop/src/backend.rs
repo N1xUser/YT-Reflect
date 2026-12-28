@@ -6,9 +6,9 @@ use std::thread;
 use yt_reflect_audio::{StreamRefresh, StreamSource};
 
 use yt_reflect_domain::catalog::{
-    AccountInfo, AlbumPage, ArtistPage, AuthSession, CatalogItem, ExploreFeed, HistoryPage,
-    HomeFeed, LibraryPage, MoodSection, NextQueuePage, PlaylistPage, ResolvedAudioStream,
-    ResolvedLyrics, SearchFilter, SearchPage, Track,
+    AccountInfo, AlbumPage, ArtistPage, AuthSession, CatalogItem, CommentsPage, ExploreFeed,
+    HistoryPage, HomeFeed, LibraryPage, MoodSection, NextQueuePage, PlaylistPage, RelatedPage,
+    ResolvedAudioStream, ResolvedLyrics, SearchFilter, SearchPage, Track,
 };
 use yt_reflect_domain::innertube::InnertubeClient;
 
@@ -164,6 +164,31 @@ pub enum BackendJob {
         video_id: String,
         playlist_id: Option<String>,
     },
+    Related {
+        epoch: u64,
+        video_id: String,
+    },
+    Comments {
+        epoch: u64,
+        video_id: String,
+    },
+    CommentsMore {
+        epoch: u64,
+        token: String,
+        replace: bool,
+        parent: Option<String>,
+    },
+    SendComment {
+        epoch: u64,
+        params: String,
+        parent: Option<String>,
+        text: String,
+    },
+    LikeComment {
+        epoch: u64,
+        id: String,
+        action: String,
+    },
 }
 
 pub enum StreamJob {
@@ -278,6 +303,31 @@ pub enum BackendEvent {
     WriteStatus {
         message: String,
     },
+    Related {
+        epoch: u64,
+        result: Result<RelatedPage, String>,
+    },
+    Comments {
+        epoch: u64,
+        result: Result<Option<CommentsPage>, String>,
+    },
+    CommentsMore {
+        epoch: u64,
+        replace: bool,
+        parent: Option<String>,
+        result: Result<CommentsPage, String>,
+    },
+    CommentSent {
+        epoch: u64,
+        parent: Option<String>,
+        text: String,
+        result: Result<(), String>,
+    },
+    CommentLikeFailed {
+        epoch: u64,
+        id: String,
+        error: String,
+    },
 }
 
 impl BackendEvent {
@@ -307,6 +357,11 @@ impl BackendEvent {
             Self::LibrarySynced(..) => "LibrarySynced",
             Self::PlaylistCreated { .. } => "PlaylistCreated",
             Self::WriteStatus { .. } => "WriteStatus",
+            Self::Related { .. } => "Related",
+            Self::Comments { .. } => "Comments",
+            Self::CommentsMore { .. } => "CommentsMore",
+            Self::CommentSent { .. } => "CommentSent",
+            Self::CommentLikeFailed { .. } => "CommentLikeFailed",
         }
     }
 }
@@ -882,6 +937,62 @@ fn run_browse_job(client: &InnertubeClient, job: BackendJob) -> Option<BackendEv
         } => {
             let _ = client.register_playback_history(&video_id, playlist_id.as_deref());
             None
+        }
+        BackendJob::Related { epoch, video_id } => {
+            let result = client
+                .next_queue(Some(&video_id), None, None)
+                .and_then(|page| match page.related_browse_id {
+                    Some(id) => client.related(&id),
+                    None => Ok(RelatedPage::default()),
+                })
+                .map_err(|e| e.to_string());
+            Some(BackendEvent::Related { epoch, result })
+        }
+        BackendJob::Comments { epoch, video_id } => Some(BackendEvent::Comments {
+            epoch,
+            result: client.comments(&video_id).map_err(|e| e.to_string()),
+        }),
+        BackendJob::CommentsMore {
+            epoch,
+            token,
+            replace,
+            parent,
+        } => Some(BackendEvent::CommentsMore {
+            epoch,
+            replace,
+            result: client
+                .comments_continuation(&token, u8::from(parent.is_some()))
+                .map_err(|e| e.to_string()),
+            parent,
+        }),
+        BackendJob::SendComment {
+            epoch,
+            params,
+            parent,
+            text,
+        } => {
+            let result = if parent.is_some() {
+                client.reply_to_comment(&params, &text)
+            } else {
+                client.post_comment(&params, &text)
+            }
+            .map_err(|e| e.to_string());
+            Some(BackendEvent::CommentSent {
+                epoch,
+                parent,
+                text,
+                result,
+            })
+        }
+        BackendJob::LikeComment { epoch, id, action } => {
+            client
+                .comment_action(&action)
+                .err()
+                .map(|error| BackendEvent::CommentLikeFailed {
+                    epoch,
+                    id,
+                    error: error.to_string(),
+                })
         }
     }
 }

@@ -424,6 +424,26 @@ impl TextAtlas {
     }
 }
 
+pub fn text_width(text: &str, size: f32, weight: TextWeight) -> f32 {
+    static FONTS: std::sync::OnceLock<Option<(Arc<Font>, Arc<Font>)>> = std::sync::OnceLock::new();
+    let Some((bold, regular)) = FONTS.get_or_init(|| load_fonts().ok()) else {
+        return text.chars().count() as f32 * size * 0.6;
+    };
+    let font = match weight {
+        TextWeight::Bold => bold,
+        TextWeight::Regular => regular,
+    };
+    text.chars()
+        .map(|ch| {
+            if font.lookup_glyph_index(ch) == 0 {
+                size * 1.35
+            } else {
+                font.advance_width(ch, size)
+            }
+        })
+        .sum()
+}
+
 pub struct TextStyle<'a> {
     pub x: f32,
     pub y: f32,

@@ -88,7 +88,7 @@ impl Raster<'_> {
                     ink,
                     ..
                 } => self.rect(*bounds, *radius, [ink[0], ink[1], ink[2], ink[3] * 0.25]),
-                Element::Shadow { .. } | Element::Bar { .. } => {}
+                Element::Clip(_) | Element::Shadow { .. } | Element::Bar { .. } => {}
                 Element::Logo { bounds, opacity } => self.draw_logo(*bounds, *opacity),
                 Element::Artwork {
                     bounds,

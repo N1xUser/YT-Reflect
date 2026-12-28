@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use yt_reflect_domain::catalog::{ExploreFeed, ShelfSection};
 use yt_reflect_domain::queue::Repeat;
-use yt_reflect_ui::ui::{CollectionVerb, UiDownload, card_menu_action};
+use yt_reflect_ui::ui::{CollectionVerb, MenuPage, SleepChoice, UiDownload, card_menu_action};
 
 use super::*;
 use crate::backend::{Collection, CollectionUse, DownloadJob, DownloadUpdate};
@@ -250,6 +250,11 @@ impl App {
             queue_index,
             recommended: self.recommends() && queue_index.is_none(),
             kind: UiItemKind::Song,
+            playing: self
+                .play_queue
+                .current_item()
+                .is_some_and(|item| item.id == id),
+            page: MenuPage::Main,
             track_id: id,
         });
         self.anim.trigger_context_pop();
@@ -772,16 +777,12 @@ impl App {
 
     pub(super) fn cycle_sleep(&mut self) {
         let now = Instant::now();
-        self.sleep = self.sleep.following(now);
-        self.audio.volume(self.prefs.volume);
-        self.status = Some(match self.sleep {
-            Sleep::Off => String::from("Sleep timer off"),
-            Sleep::At(deadline) => {
-                let minutes = (deadline - now).as_secs() / 60;
-                format!("Music stops in {minutes} minutes")
-            }
-            Sleep::EndOfTrack => String::from("Music stops after this song"),
-        });
+        let choice = match self.sleep.following(now) {
+            Sleep::Off => SleepChoice::Off,
+            Sleep::At(deadline) => SleepChoice::Minutes(((deadline - now).as_secs() / 60) as u16),
+            Sleep::EndOfTrack => SleepChoice::EndOfSong,
+        };
+        self.set_sleep(choice);
     }
 
     pub(super) fn advance_sleep(&mut self) {

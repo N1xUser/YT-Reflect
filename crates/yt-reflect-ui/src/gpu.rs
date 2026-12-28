@@ -39,16 +39,19 @@ struct Quad {
     uv: [f32; 4],
     style: [f32; 4],
     uv_clip: [f32; 4],
+    clip: [f32; 4],
 }
 
 const FULL_UV_CLIP: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+const NO_CLIP: [f32; 4] = [-1.0e6, -1.0e6, 1.0e6, 1.0e6];
 
-const QUAD_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+const QUAD_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
     0 => Float32x4,
     1 => Float32x4,
     2 => Float32x4,
     3 => Float32x4,
-    4 => Float32x4
+    4 => Float32x4,
+    5 => Float32x4
 ];
 
 #[repr(C)]
@@ -62,6 +65,8 @@ struct Optics {
     lighting: [f32; 4],
     extra: [f32; 4],
     highlight_rgb: [f32; 4],
+    /// The brightest the glass may get behind text, and how much its middle is blurred.
+    legibility: [f32; 4],
 }
 
 pub enum DrawResult {
@@ -688,7 +693,7 @@ impl Renderer {
             entries: &[
                 tex_layout(0),
                 sampler_layout(1),
-                uniform_layout(2, true, 128, ShaderStages::FRAGMENT),
+                uniform_layout(2, true, size_of::<Optics>() as u64, ShaderStages::FRAGMENT),
                 tex_layout(3),
             ],
         });
@@ -1240,7 +1245,24 @@ impl Renderer {
             let (optics, clip) =
                 glass_params(glass.style, glass.opacity, cfg, scale, width, height);
             lens_reach = lens_reach.max(optics.optics[1].abs() * 1.5 + 3.0);
-            clips[i] = clip;
+            clips[i] = match glass.clip {
+                Some(limit) => {
+                    let [left, top, right, bottom] =
+                        clip_edges(Some(limit), scale).map(|edge| edge.round().max(0.0) as u32);
+                    clip.and_then(|clip| {
+                        intersection(
+                            clip,
+                            [
+                                left,
+                                top,
+                                right.saturating_sub(left),
+                                bottom.saturating_sub(top),
+                            ],
+                        )
+                    })
+                }
+                None => clip,
+            };
             let offset = stride * (i + 1);
             optics_end = offset + optics_size;
             self.optics_upload[offset..optics_end].copy_from_slice(bytemuck::bytes_of(&optics));
@@ -1264,6 +1286,12 @@ impl Renderer {
                 lighting: [0.0; 4],
                 extra: [eb.strength.clamp(0.0, 1.0), eb.ramp, 0.0, eb.direction],
                 highlight_rgb: [0.0; 4],
+                // Without a tint it only softens an edge of the page.
+                legibility: if cfg.adaptive_contrast && eb.tint[3] > 0.0 {
+                    [0.16, 0.0, 0.0, 0.0]
+                } else {
+                    [0.0; 4]
+                },
             };
             let offset = stride * (MAX_GLASS + 1 + i);
             optics_end = offset + optics_size;
@@ -1303,6 +1331,7 @@ impl Renderer {
             uv: FULL_UV_CLIP,
             style: [0.0; 4],
             uv_clip: FULL_UV_CLIP,
+            clip: NO_CLIP,
         });
         self.collect_elements(&scene.base_elements, scale);
         let base_end = self.quads.len() as u32;
@@ -1328,6 +1357,7 @@ impl Renderer {
                         uv: FULL_UV_CLIP,
                         style: [(glass.radius + 4.0) * scale, 7.0, pad * scale, 0.0],
                         uv_clip,
+                        clip: clip_edges(glass.clip, scale),
                     }));
             }
         }
@@ -1574,11 +1604,14 @@ impl Renderer {
     }
 
     fn collect_elements(&mut self, elements: &[Element], scale: f32) {
+        let mut clip = NO_CLIP;
         for element in elements {
             if self.quads.len() >= MAX_QUADS {
                 break;
             }
+            let first = self.quads.len();
             match element {
+                Element::Clip(bounds) => clip = clip_edges(*bounds, scale),
                 Element::Solid {
                     bounds,
                     radius,
@@ -1589,6 +1622,7 @@ impl Renderer {
                     uv: [0.0, 0.0, 1.0, 1.0],
                     style: [radius * scale, 0.0, 0.0, 0.0],
                     uv_clip: FULL_UV_CLIP,
+                    clip: NO_CLIP,
                 }),
                 Element::Border {
                     bounds,
@@ -1601,6 +1635,7 @@ impl Renderer {
                     uv: [0.0, 0.0, 1.0, 1.0],
                     style: [radius * scale, 5.0, (thickness * scale).max(1.0), 0.0],
                     uv_clip: FULL_UV_CLIP,
+                    clip: NO_CLIP,
                 }),
                 Element::Shadow {
                     bounds,
@@ -1620,6 +1655,7 @@ impl Renderer {
                         uv: [0.0, 0.0, 1.0, 1.0],
                         style: [radius * scale, 7.0, blur * scale, 0.0],
                         uv_clip: FULL_UV_CLIP,
+                        clip: NO_CLIP,
                     });
                 }
                 Element::Logo { bounds, opacity } => self.quads.push(Quad {
@@ -1628,6 +1664,7 @@ impl Renderer {
                     uv: [0.0, 0.0, 1.0, 1.0],
                     style: [7.0 * scale, 10.0, 0.0, 0.0],
                     uv_clip: FULL_UV_CLIP,
+                    clip: NO_CLIP,
                 }),
                 Element::Artwork {
                     bounds,
@@ -1659,6 +1696,7 @@ impl Renderer {
                                 uv,
                                 style: [radius * scale, 3.0, blur, *dissolve],
                                 uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
+                                clip: NO_CLIP,
                             });
                         } else if !self.has_artwork {
                             self.push_placeholder(*bounds, *radius, scale, *opacity);
@@ -1680,6 +1718,7 @@ impl Renderer {
                             uv,
                             style: [radius * scale, 2.0, *angle, *dissolve],
                             uv_clip: FULL_UV_CLIP,
+                            clip: NO_CLIP,
                         });
                     }
                 }
@@ -1704,6 +1743,7 @@ impl Renderer {
                             uv,
                             style: [radius * scale, 9.0, 0.0, 0.0],
                             uv_clip: FULL_UV_CLIP,
+                            clip: NO_CLIP,
                         });
                     }
                 }
@@ -1728,6 +1768,7 @@ impl Renderer {
                             uv: FULL_UV_CLIP,
                             style: [0.0; 4],
                             uv_clip: FULL_UV_CLIP,
+                            clip: NO_CLIP,
                         });
                     }
                     for (uv, alpha, blur) in [(thumb, 1.0, 0.13), (ready, fade, 0.0)] {
@@ -1738,6 +1779,7 @@ impl Renderer {
                                 uv,
                                 style: [0.0, 3.0, uv[2].min(uv[3]) * blur, 0.0],
                                 uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
+                                clip: NO_CLIP,
                             });
                         }
                     }
@@ -1764,6 +1806,7 @@ impl Renderer {
                         uv: [0.0, 0.0, 1.0, 1.0],
                         style: [half, 11.0, 0.0, 0.0],
                         uv_clip: [ax - left, ay - top, bx - left, by - top],
+                        clip: NO_CLIP,
                     });
                 }
                 Element::WavyBar { bounds, phase, ink } => self.quads.push(Quad {
@@ -1772,6 +1815,7 @@ impl Renderer {
                     uv: [0.0, 0.0, 1.0, 1.0],
                     style: [0.0, 8.0, *phase, 3.0 * scale],
                     uv_clip: FULL_UV_CLIP,
+                    clip: NO_CLIP,
                 }),
                 Element::Image {
                     bounds,
@@ -1787,6 +1831,7 @@ impl Renderer {
                                 uv,
                                 style: [radius * scale, 3.0, 0.0, 0.0],
                                 uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
+                                clip: NO_CLIP,
                             });
                         } else {
                             if self.missing_thumbs.len() < 48
@@ -1806,6 +1851,7 @@ impl Renderer {
                     uv: [0.0, 0.0, 1.0, 1.0],
                     style: [0.0, 6.0, icon.id(), 0.0],
                     uv_clip: FULL_UV_CLIP,
+                    clip: NO_CLIP,
                 }),
                 Element::Text {
                     x,
@@ -1862,6 +1908,7 @@ impl Renderer {
                                 color,
                                 style: [0.0, 1.0, 0.0, pad],
                                 uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
+                                clip: NO_CLIP,
                             });
                             if let Some((active, _)) = highlight
                                 && progress > 0.0
@@ -1874,10 +1921,16 @@ impl Renderer {
                                     color: *active,
                                     style: [0.0, 4.0, progress, 0.0],
                                     uv_clip: [uv[0], uv[1], uv[0] + uv[2], uv[1] + uv[3]],
+                                    clip: NO_CLIP,
                                 });
                             }
                         },
                     );
+                }
+            }
+            if clip != NO_CLIP {
+                for quad in &mut self.quads[first..] {
+                    quad.clip = clip;
                 }
             }
         }
@@ -1891,6 +1944,7 @@ impl Renderer {
             uv: [0.0, 0.0, 1.0, 1.0],
             style: [radius * scale, 0.0, 0.0, 0.0],
             uv_clip: FULL_UV_CLIP,
+            clip: NO_CLIP,
         });
         if self.quads.len() < MAX_QUADS && bounds.w >= 28.0 && bounds.h >= 28.0 {
             let icon_s = (bounds.w.min(bounds.h) * 0.34).clamp(14.0, 48.0);
@@ -1906,9 +1960,17 @@ impl Renderer {
                 uv: [0.0, 0.0, 1.0, 1.0],
                 style: [0.0, 6.0, Icon::MusicNote.id(), 0.0],
                 uv_clip: FULL_UV_CLIP,
+                clip: NO_CLIP,
             });
         }
     }
+}
+
+fn clip_edges(bounds: Option<Rect>, scale: f32) -> [f32; 4] {
+    bounds.map_or(NO_CLIP, |bounds| {
+        let [x, y, w, h] = bounds.physical(scale);
+        [x, y, x + w, y + h]
+    })
 }
 
 fn visible_shadow(shadow: [f32; 4], panel: [f32; 4], radius: f32) -> [Option<[f32; 4]>; 4] {
@@ -2003,6 +2065,12 @@ fn glass_params(
             depth_mag,
         ],
         highlight_rgb: [hl[0], hl[1], hl[2], opacity],
+        // Light glass carries dark text or none, so it stays bright.
+        legibility: if cfg.adaptive_contrast && crate::luminance(glass.tint) < 0.5 {
+            [0.15, 0.92, 0.0, 0.0]
+        } else {
+            [0.0; 4]
+        },
     };
     let left = (x.floor().max(0.0) as u32).min(width);
     let top = (y.floor().max(0.0) as u32).min(height);

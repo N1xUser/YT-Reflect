@@ -12,6 +12,7 @@ mod library;
 #[cfg(feature = "memory-profile")]
 mod memory_profile;
 mod model;
+mod panels;
 mod prefs;
 mod transport;
 mod tray;
@@ -52,11 +53,12 @@ use yt_reflect_domain::catalog::{
 use yt_reflect_domain::equalizer::{DolbyAtmosMode, EqualizerPreset};
 use yt_reflect_domain::lyrics::Lyrics;
 use yt_reflect_ui::ui::{
-    CollectionVerb, DrawerTab, Hit, LibraryFilter, NavTab, NowPlayingMode, Route, SearchFilterTab,
-    UiAccountState, UiAction, UiArtistDetail, UiBrowsePage, UiCard, UiCollectionDetail,
-    UiContextMenu, UiDiscordState, UiDownload, UiEqState, UiItemKind, UiLyricLine, UiMoodCard,
-    UiPlayback, UiPlaylistRef, UiSearchPage, UiShelf, UiTrack, UiViewState, compose_ui,
-    fps_from_fraction, hit_at, hover_target_at, same_target, toggle_action_key, volume_fraction,
+    CollectionVerb, DrawerTab, Hit, LibraryFilter, MenuPage, NavTab, NowPlayingMode, Route,
+    SearchFilterTab, UiAccountState, UiAction, UiArtistDetail, UiBrowsePage, UiCard,
+    UiCollectionDetail, UiContextMenu, UiDiscordState, UiDownload, UiEqState, UiItemKind,
+    UiLyricLine, UiMoodCard, UiPlayback, UiPlaylistRef, UiSearchPage, UiShelf, UiTrack,
+    UiViewState, compose_ui, fps_from_fraction, hit_at, hover_target_at, same_target,
+    toggle_action_key, volume_fraction,
 };
 use yt_reflect_ui::{
     APP_NAME, AppBackgroundMode, ArtworkPixels, AudioQualityPref, BackgroundVideoQuality,
@@ -119,6 +121,7 @@ struct Standby {
 
 /// How often to ask for another stream of a song before giving up on it.
 const STREAM_ATTEMPTS: usize = 3;
+const QUICK_PICKS: usize = 20;
 const OFFLINE_RETRY: Duration = Duration::from_secs(3);
 /// Prepare the next song this long before the end, even if the current one is still arriving.
 const PREPARE_BEFORE_NS: u64 = 45_000_000_000;
@@ -133,6 +136,7 @@ struct LaunchOptions {
     initial_settings_tab: Option<SettingsTab>,
     initial_search: Option<String>,
     initial_play: Option<String>,
+    initial_panel: Option<DrawerTab>,
 }
 
 struct PreparedHomeFeed {
@@ -343,6 +347,15 @@ struct Location {
     collection: Option<String>,
 }
 
+/// Work in progress stays longer, until its result replaces it.
+fn status_time(status: &str) -> Duration {
+    if status.ends_with("...") || status.starts_with("Loading ") {
+        return Duration::from_secs(20);
+    }
+    let reading = 1600 + status.chars().count() as u64 * 45;
+    Duration::from_millis(reading.clamp(2400, 7000))
+}
+
 fn advance_opacity(value: &mut f32, target: f32, step: f32) -> bool {
     let last = *value;
     *value += (target - *value).clamp(-step, step);
@@ -489,11 +502,27 @@ struct App {
     scroll_y: f32,
     drawer_scroll_y: f32,
     cursor: [f32; 2],
-    window_logical: [f32; 2],
+    drawer_rect: Option<Rect>,
+    side_rect: Option<Rect>,
+    max_side_scroll_y: f32,
+    sidebar_spring: Spring,
+    settings_nav_spring: Spring,
+    settings_query: String,
+    settings_search_focused: bool,
+    settings_over: Route,
+    settings_over_scroll_y: f32,
+    comments: panels::CommentsPanel,
+    related: panels::RelatedPanel,
+    sleep_minutes: u16,
+    lyrics_source: String,
+    /// Searches for the lyrics of this song that have not answered yet.
+    lyrics_searches: u32,
+    shelf_pages: HashMap<usize, usize>,
     modifiers: Modifiers,
     hover: Option<UiAction>,
     pressed: Option<UiAction>,
     status: Option<String>,
+    status_shown: Option<(String, Instant)>,
     loading: bool,
     loaded: bool,
     ended_handled: bool,
@@ -741,11 +770,26 @@ impl App {
             scroll_y: 0.0,
             drawer_scroll_y: 0.0,
             cursor: [0.0; 2],
-            window_logical: [1280.0, 820.0],
+            drawer_rect: None,
+            side_rect: None,
+            max_side_scroll_y: 0.0,
+            sidebar_spring: Spring::new(0.0, 210.0, 28.0),
+            settings_nav_spring: Spring::new(0.0, 210.0, 28.0),
+            settings_query: String::new(),
+            settings_search_focused: false,
+            settings_over: Route::Tab(NavTab::Home),
+            settings_over_scroll_y: 0.0,
+            comments: panels::CommentsPanel::default(),
+            related: panels::RelatedPanel::default(),
+            sleep_minutes: 0,
+            lyrics_source: String::new(),
+            lyrics_searches: 0,
+            shelf_pages: HashMap::new(),
             modifiers: Modifiers::default(),
             hover: None,
             pressed: None,
             status: None,
+            status_shown: None,
             loading: false,
             loaded: false,
             ended_handled: false,
@@ -1036,7 +1080,9 @@ impl App {
     fn sync_toggle_springs(&mut self, dt: f32) -> bool {
         let g = self.prefs.glass_config;
         let p = self.prefs.player_config;
-        let pairs: [(UiAction, bool); 25] = [
+        let pairs: [(UiAction, bool); 27] = [
+            (UiAction::ToggleSidebar, self.prefs.sidebar_collapsed),
+            (UiAction::ToggleShuffle, self.play_queue.shuffled()),
             (UiAction::ToggleAutoplay, self.prefs.autoplay),
             (
                 UiAction::ToggleRecommendedAlbums,
@@ -1168,11 +1214,11 @@ impl App {
                 continue;
             }
             tracks.push(QueueItem::from_saved(saved).to_ui_track(&mut self.artwork));
-            if tracks.len() >= 9 {
+            if tracks.len() >= QUICK_PICKS {
                 break;
             }
         }
-        if tracks.len() < 9
+        if tracks.len() < QUICK_PICKS
             && let Some(home) = &self.home_feed
         {
             for section in &home.sections {
@@ -1182,12 +1228,12 @@ impl App {
                             continue;
                         }
                         tracks.push(track_to_ui(track, &mut self.artwork));
-                        if tracks.len() >= 9 {
+                        if tracks.len() >= QUICK_PICKS {
                             break;
                         }
                     }
                 }
-                if tracks.len() >= 9 {
+                if tracks.len() >= QUICK_PICKS {
                     break;
                 }
             }
@@ -1219,6 +1265,8 @@ impl App {
         self.resolved_stream = None;
         self.lyrics = Lyrics::default();
         self.lyrics_ui.clear();
+        self.lyrics_source.clear();
+        self.lyrics_searches = 0;
 
         if item.to_saved().is_some() {
             self.record_recent_track(&item);
@@ -1276,6 +1324,7 @@ impl App {
                         self.stream_retry_offset,
                     );
                 }
+                self.lyrics_searches += 1;
                 self.backend.send(BackendJob::Lyrics {
                     request,
                     video_id: video_id.clone(),
@@ -1645,6 +1694,14 @@ impl App {
         self.custom_background = Some(art);
     }
 
+    fn side_spring(&mut self) -> &mut Spring {
+        if self.route == Route::Settings {
+            &mut self.settings_nav_spring
+        } else {
+            &mut self.sidebar_spring
+        }
+    }
+
     fn reset_scroll(&mut self) {
         self.scroll_y = 0.0;
         self.scroll_spring = Spring::smooth(0.0);
@@ -1670,6 +1727,17 @@ impl App {
         if current == next {
             return;
         }
+        if next.route == Route::Settings {
+            self.settings_over = match current.route {
+                Route::NowPlaying => Route::Tab(self.active_tab),
+                route => route,
+            };
+            self.settings_over_scroll_y = if current.route == Route::NowPlaying {
+                0.0
+            } else {
+                self.scroll_y
+            };
+        }
         self.back_stack.push(current);
         if self.back_stack.len() > 32 {
             self.back_stack.remove(0);
@@ -1682,11 +1750,21 @@ impl App {
         self.context_menu = None;
         self.layout_menu_open = false;
         self.quality_menu_open = false;
+        self.settings_search_focused = false;
+        let leaving_settings = self.route == Route::Settings && next.route != Route::Settings;
         self.route = next.route;
         if let Route::Tab(tab) = next.route {
             self.active_tab = tab;
         }
         self.reset_scroll();
+        if leaving_settings {
+            self.settings_query.clear();
+            if self.route == self.settings_over {
+                self.scroll_y = self.settings_over_scroll_y;
+                self.scroll_spring = Spring::smooth(self.scroll_y);
+                self.max_scroll_y = self.max_scroll_y.max(self.scroll_y);
+            }
+        }
         self.loading_more = false;
         self.anim.trigger_route_bounce();
         if self.collection_id != next.collection || self.collection_loading {
@@ -1773,6 +1851,7 @@ impl App {
             feed.chips = std::mem::take(&mut previous.chips);
         }
         self.home_shelves = shelves;
+        self.shelf_pages.clear();
         self.home_feed = Some(feed);
         self.displayed_home_chip = chip;
         self.status = None;
@@ -2234,8 +2313,23 @@ impl App {
                     }
                 }
             }
+            UiAction::SetDrawer(DrawerTab::Lyrics)
+                if self.lyrics_missing() && self.drawer != DrawerTab::Lyrics =>
+            {
+                self.context_menu = None;
+                self.status = Some("This song has no lyrics".into());
+            }
             UiAction::SetDrawer(tab) => {
                 self.anim.clear_hover();
+                self.context_menu = None;
+                self.comments.ui.focused = false;
+                if self.route == Route::Settings && tab != DrawerTab::None {
+                    self.go_back();
+                    if self.drawer == tab {
+                        self.redraw();
+                        return;
+                    }
+                }
                 if self.drawer == tab || tab == DrawerTab::None {
                     self.drawer = DrawerTab::None;
                     self.anim.set_drawer_open(false);
@@ -2857,6 +2951,7 @@ impl App {
                 self.prefs.lyrics_config.glow = !self.prefs.lyrics_config.glow;
             }
             UiAction::Share => {
+                self.context_menu = None;
                 if let Some(item) = self.play_queue.current_item()
                     && let TrackSource::YouTube { video_id, .. } = &item.source
                 {
@@ -2888,6 +2983,61 @@ impl App {
                 self.activate(UiAction::SetDrawer(target));
             }
             UiAction::SleepTimer => self.cycle_sleep(),
+            UiAction::Block => {}
+            UiAction::CloseSettings => {
+                if self.back_stack.is_empty() {
+                    self.navigate_to(Route::Tab(self.active_tab));
+                } else {
+                    self.go_back();
+                }
+            }
+            UiAction::FocusSettingsSearch => self.settings_search_focused = true,
+            UiAction::ClearSettingsSearch => {
+                self.settings_query.clear();
+                self.settings_search_focused = true;
+            }
+            UiAction::ToggleFullscreen => self.toggle_fullscreen(),
+            UiAction::OpenProjectPage => {
+                let _ = open::that("https://github.com/N1xUser/YT-Reflect");
+            }
+            UiAction::OpenSleepMenu { x, y } => {
+                self.context_menu = Some(UiContextMenu {
+                    x,
+                    y,
+                    title: String::from("Sleep timer"),
+                    page: MenuPage::Sleep,
+                    ..Default::default()
+                });
+                self.anim.trigger_context_pop();
+            }
+            UiAction::OpenMenuPage(page) => {
+                if let Some(menu) = &mut self.context_menu {
+                    menu.page = page;
+                }
+            }
+            UiAction::SetSleep(choice) => {
+                self.context_menu = None;
+                self.set_sleep(choice);
+            }
+            UiAction::NudgeLyrics(change) => self.nudge_lyrics(change),
+            UiAction::CopyLink { kind, id } => {
+                self.context_menu = None;
+                self.copy_link(kind, &id);
+            }
+            UiAction::PageShelf { shelf, page } => {
+                self.shelf_pages.insert(shelf, page);
+            }
+            action @ (UiAction::ReloadComments
+            | UiAction::SortComments { .. }
+            | UiAction::LoadMoreComments
+            | UiAction::LoadMoreReplies(_)
+            | UiAction::ToggleReplies(_)
+            | UiAction::ExpandComment(_)
+            | UiAction::LikeComment(_)
+            | UiAction::ReplyToComment(_)
+            | UiAction::FocusComment
+            | UiAction::CancelComment
+            | UiAction::SubmitComment) => self.comment_action(action),
             UiAction::AudioOutput => {
                 self.output_devices = yt_reflect_audio::list_output_devices();
                 self.activate(UiAction::OpenSettingsTab(SettingsTab::Equalizer));
@@ -2930,6 +3080,33 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+        if key == &Key::Named(NamedKey::F11) {
+            if !repeat {
+                self.toggle_fullscreen();
+            }
+            return;
+        }
+        if self.comments.ui.focused
+            && self.drawer == DrawerTab::Comments
+            && self.comment_key(key, text)
+        {
+            self.redraw();
+            return;
+        }
+        if self.settings_search_focused && self.route == Route::Settings {
+            let handled = match key {
+                Key::Named(NamedKey::Escape | NamedKey::Enter) => {
+                    self.settings_search_focused = false;
+                    true
+                }
+                _ => panels::edit_text(&mut self.settings_query, key, text, &self.modifiers, 60),
+            };
+            if handled {
+                self.settings_nav_spring.snap(0.0);
+                self.redraw();
+                return;
             }
         }
         if self.search_focused {
@@ -3012,6 +3189,12 @@ impl App {
                 "q" => self.activate(UiAction::SetDrawer(DrawerTab::Queue)),
                 "l" => self.activate(UiAction::SetDrawer(DrawerTab::Lyrics)),
                 "e" => self.activate(UiAction::SetDrawer(DrawerTab::Equalizer)),
+                "c" if !self.modifiers.state().control_key() => {
+                    self.activate(UiAction::SetDrawer(DrawerTab::Comments));
+                }
+                "t" if !self.modifiers.state().control_key() => {
+                    self.activate(UiAction::SleepTimer);
+                }
                 "m" => self.activate(UiAction::ToggleMute),
                 "s" => self.activate(UiAction::ToggleShuffle),
                 "r" => self.activate(UiAction::ToggleRepeat),
@@ -3065,6 +3248,8 @@ impl App {
                 } else if self.layout_menu_open || self.quality_menu_open {
                     self.layout_menu_open = false;
                     self.quality_menu_open = false;
+                } else if self.route == Route::Settings {
+                    self.activate(UiAction::CloseSettings);
                 } else if self.drawer != DrawerTab::None {
                     self.activate(UiAction::SetDrawer(DrawerTab::None));
                 } else if !self.back_stack.is_empty() {
@@ -3107,6 +3292,8 @@ impl App {
             self.resolved_stream = None;
             self.lyrics = Lyrics::default();
             self.lyrics_ui.clear();
+            self.lyrics_source.clear();
+            self.lyrics_searches = 0;
             self.play_queue.select(next.index);
             if let Some(item) = self.play_queue.current_item().cloned() {
                 if item.to_saved().is_some() {
@@ -3127,6 +3314,7 @@ impl App {
                         self.artwork.request_hero(item.thumbnail_url.as_deref());
                         self.artwork.request_thumb(item.thumbnail_url.as_deref());
                         self.anim.trigger_art_bounce();
+                        self.lyrics_searches += 1;
                         self.backend.send(BackendJob::Lyrics {
                             request: next.request,
                             video_id: video_id.clone(),
@@ -3771,6 +3959,23 @@ impl App {
             BackendEvent::WriteStatus { message } => {
                 self.status = Some(message);
             }
+            BackendEvent::Related { epoch, result } => self.related_loaded(epoch, result),
+            BackendEvent::Comments { epoch, result } => self.comments_loaded(epoch, result),
+            BackendEvent::CommentsMore {
+                epoch,
+                replace,
+                parent,
+                result,
+            } => self.more_comments_loaded(epoch, replace, parent, result),
+            BackendEvent::CommentSent {
+                epoch,
+                parent,
+                text,
+                result,
+            } => self.comment_sent(epoch, parent, text, result),
+            BackendEvent::CommentLikeFailed { epoch, id, error } => {
+                self.comment_like_failed(epoch, &id, &error);
+            }
             BackendEvent::NextQueue {
                 request,
                 result: Ok(page),
@@ -3827,6 +4032,7 @@ impl App {
                                 );
                             }
                             if self.lyrics_ui.is_empty() && !updated.artist.is_empty() {
+                                self.lyrics_searches += 1;
                                 self.backend.send(BackendJob::Lyrics {
                                     request,
                                     video_id: updated.id.clone(),
@@ -3902,12 +4108,13 @@ impl App {
                     }
                 }
             }
-            BackendEvent::Lyrics {
-                request,
-                result: Some(resolved),
-            } if request == self.current => {
-                self.lyrics_ui = lyrics_to_ui(&resolved.lyrics);
-                self.lyrics = resolved.lyrics;
+            BackendEvent::Lyrics { request, result } if request == self.current => {
+                self.lyrics_searches = self.lyrics_searches.saturating_sub(1);
+                if let Some(resolved) = result {
+                    self.lyrics = resolved.lyrics;
+                    self.lyrics_source = resolved.source;
+                    self.show_lyrics();
+                }
             }
             _ => {}
         }
@@ -4023,6 +4230,33 @@ impl App {
                 });
             }
         }
+    }
+
+    fn lyrics_missing(&self) -> bool {
+        self.loaded && !self.loading && self.lyrics_searches == 0 && self.lyrics_ui.is_empty()
+    }
+
+    /// Takes away the message at the bottom once there was time to read it. Says when to look again.
+    fn expire_status(&mut self, now: Instant) -> Option<Instant> {
+        let Some(status) = &self.status else {
+            self.status_shown = None;
+            return None;
+        };
+        let since = match &self.status_shown {
+            Some((shown, since)) if shown == status => *since,
+            _ => {
+                self.status_shown = Some((status.clone(), now));
+                now
+            }
+        };
+        let until = since + status_time(status);
+        if now < until {
+            return Some(until);
+        }
+        self.status = None;
+        self.status_shown = None;
+        self.redraw();
+        None
     }
 
     /// Lyrics are part of the page instead of being in the drawer.
@@ -4181,11 +4415,16 @@ impl App {
             has_track,
         };
 
+        let shown_route = if self.route == Route::Settings {
+            self.settings_over
+        } else {
+            self.route
+        };
         let library_tracks = if matches!(
-            self.route,
+            shown_route,
             Route::Tab(NavTab::Library) | Route::LibrarySection(_)
         ) {
-            let items = if self.route == Route::LibrarySection(LibraryFilter::Downloaded) {
+            let items = if shown_route == Route::LibrarySection(LibraryFilter::Downloaded) {
                 self.downloaded_items()
             } else {
                 self.local_library_items()
@@ -4386,6 +4625,19 @@ impl App {
             hide_recommended_albums: self.prefs.hide_recommended_albums,
             hidden_count: self.prefs.hidden.len(),
             max_fps: self.prefs.max_fps,
+            sidebar_scroll_y: self.sidebar_spring.value.max(0.0),
+            settings_nav_scroll_y: self.settings_nav_spring.value.max(0.0),
+            settings_query: self.settings_query.clone(),
+            settings_search_focused: self.settings_search_focused,
+            settings_over: self.settings_over,
+            settings_over_scroll_y: self.settings_over_scroll_y,
+            comments: Some(&self.comments.ui),
+            related: Some(&self.related.ui),
+            sleep: self.sleep_choice(),
+            lyrics_source: self.lyrics_source.clone(),
+            lyrics_offset_ms: self.lyrics_offset(),
+            lyrics_missing: self.lyrics_missing(),
+            shelf_pages: Some(&self.shelf_pages),
         }
     }
 
@@ -4401,7 +4653,6 @@ impl App {
             return;
         }
         let logical = size.to_logical::<f32>(window.scale_factor());
-        self.window_logical = [logical.width, logical.height];
         let mut scene = std::mem::take(&mut self.scene);
         let mut hits = std::mem::take(&mut self.hits);
         let compose_start = Instant::now();
@@ -4418,6 +4669,9 @@ impl App {
         self.hits = hits;
         self.max_scroll_y = metrics.max_scroll_y;
         self.max_drawer_scroll_y = metrics.max_drawer_scroll_y;
+        self.max_side_scroll_y = metrics.max_side_scroll_y;
+        self.side_rect = metrics.side_rect;
+        self.drawer_rect = metrics.drawer_rect;
         if self.anim.hover_alpha.target > 0.5 {
             let synced = hover_target_at(&self.hits, self.cursor[0], self.cursor[1])
                 .map(|(b, r)| (b.x, b.y, b.w, b.h, r));
@@ -4688,8 +4942,9 @@ impl ApplicationHandler<Event> for App {
                 lyrics,
                 artwork,
             } if request == self.current => {
-                self.lyrics_ui = lyrics_to_ui(&lyrics);
                 self.lyrics = lyrics;
+                self.lyrics_source = String::from("This file");
+                self.show_lyrics();
                 self.artwork.set_local_hero(artwork, self.renderer.as_mut());
             }
             Event::Picked(paths) => {
@@ -4938,6 +5193,22 @@ impl ApplicationHandler<Event> for App {
                     if !matches!(target, Some(UiAction::FocusSearch)) {
                         self.search_focused = false;
                     }
+                    if !matches!(
+                        target,
+                        Some(UiAction::FocusSettingsSearch | UiAction::ClearSettingsSearch)
+                    ) {
+                        self.settings_search_focused = false;
+                    }
+                    if !matches!(
+                        target,
+                        Some(
+                            UiAction::FocusComment
+                                | UiAction::SubmitComment
+                                | UiAction::ReplyToComment(_)
+                        )
+                    ) {
+                        self.comments.ui.focused = false;
+                    }
                     if let Some(hit) = matched_hit
                         && is_slider_action(&hit.action)
                     {
@@ -5004,12 +5275,19 @@ impl ApplicationHandler<Event> for App {
                     MouseScrollDelta::LineDelta(_, y) => -y * 72.0,
                     MouseScrollDelta::PixelDelta(p) => -(p.y as f32) * 1.25,
                 };
+                let inside = |rect: Option<Rect>| {
+                    rect.is_some_and(|rect| rect.contains(self.cursor[0], self.cursor[1]))
+                };
                 let over_drawer = if self.drawer == DrawerTab::None {
                     self.shows_live_lyrics()
                 } else {
-                    self.cursor[0] >= self.window_logical[0] - 460.0
+                    inside(self.drawer_rect)
                 };
-                if over_drawer {
+                if inside(self.side_rect) {
+                    let limit = self.max_side_scroll_y.max(0.0);
+                    let spring = self.side_spring();
+                    spring.set_target((spring.target + dy).clamp(0.0, limit));
+                } else if over_drawer {
                     let next_target = (self.drawer_scroll_spring.target + dy)
                         .clamp(0.0, self.max_drawer_scroll_y.max(0.0));
                     self.drawer_scroll_spring.set_target(next_target);
@@ -5112,7 +5390,14 @@ impl ApplicationHandler<Event> for App {
             self.drawer_scroll_spring
                 .set_target(self.max_drawer_scroll_y.max(0.0));
         }
-        let scroll_active = self.scroll_spring.step(dt);
+        let side_limit = self.max_side_scroll_y.max(0.0);
+        let side_spring = self.side_spring();
+        if side_spring.target > side_limit {
+            side_spring.set_target(side_limit);
+        }
+        let side_active = side_spring.step(dt);
+        self.update_panels();
+        let scroll_active = side_active | self.scroll_spring.step(dt);
         self.scroll_y = self
             .scroll_spring
             .value
@@ -5192,9 +5477,11 @@ impl ApplicationHandler<Event> for App {
         if was_open != self.diagnostics.is_open() {
             self.redraw();
         }
+        let status_deadline = self.expire_status(now);
         let next_deadline = wallpaper_deadline
             .into_iter()
             .chain(diagnostics_deadline)
+            .chain(status_deadline)
             .min();
         let update = self.loading
             || self.search_loading
@@ -5493,6 +5780,7 @@ fn parse_launch_options(args: Vec<OsString>) -> LaunchOptions {
     let mut initial_settings_tab = None;
     let mut initial_search = None;
     let mut initial_play = None;
+    let mut initial_panel = None;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -5534,6 +5822,23 @@ fn parse_launch_options(args: Vec<OsString>) -> LaunchOptions {
                         "player" | "lyrics" => Some(SettingsTab::PlayerLyrics),
                         "audio" | "eq" | "equalizer" => Some(SettingsTab::Equalizer),
                         "discord" => Some(SettingsTab::Discord),
+                        "general" => Some(SettingsTab::General),
+                        "downloads" => Some(SettingsTab::Downloads),
+                        "shortcuts" => Some(SettingsTab::Shortcuts),
+                        "playback" => Some(SettingsTab::Playback),
+                        "about" => Some(SettingsTab::About),
+                        _ => None,
+                    };
+                }
+            }
+            "--panel" => {
+                if let Some(val) = iter.next() {
+                    initial_panel = match val.to_string_lossy().to_ascii_lowercase().as_str() {
+                        "queue" => Some(DrawerTab::Queue),
+                        "lyrics" => Some(DrawerTab::Lyrics),
+                        "comments" => Some(DrawerTab::Comments),
+                        "related" => Some(DrawerTab::Related),
+                        "equalizer" => Some(DrawerTab::Equalizer),
                         _ => None,
                     };
                 }
@@ -5562,6 +5867,7 @@ fn parse_launch_options(args: Vec<OsString>) -> LaunchOptions {
         initial_settings_tab,
         initial_search,
         initial_play,
+        initial_panel,
     }
 }
 
@@ -5596,7 +5902,7 @@ fn instance_lock_releases_on_exit() {
 fn launch(args: Vec<OsString>) -> Result<(), String> {
     if args.iter().any(|arg| arg == "--help") {
         println!(
-            "{APP_NAME} [--ephemeral] [--collapsed] [--route home|radio|library|explore|search|nowplaying|settings] [--search QUERY] [--play VIDEO_ID] [FILES...]\n{APP_NAME} --inspect FILE\n{APP_NAME} --audio-smoke FILE\n{APP_NAME} --transition-smoke FIRST SECOND\n{APP_NAME} --window-smoke"
+            "{APP_NAME} [--ephemeral] [--collapsed] [--route home|radio|library|explore|search|nowplaying|settings] [--panel queue|lyrics|comments|related|equalizer] [--search QUERY] [--play VIDEO_ID] [FILES...]\n{APP_NAME} --inspect FILE\n{APP_NAME} --audio-smoke FILE\n{APP_NAME} --transition-smoke FIRST SECOND\n{APP_NAME} --window-smoke"
         );
         return Ok(());
     }
@@ -5678,6 +5984,9 @@ fn launch(args: Vec<OsString>) -> Result<(), String> {
         app.route = Route::Tab(NavTab::Search);
         app.search_query = query;
         app.trigger_search();
+    }
+    if let Some(panel) = options.initial_panel {
+        app.activate(UiAction::SetDrawer(panel));
     }
     if let Some(route) = options.initial_route {
         if let Route::Tab(tab) = route {
